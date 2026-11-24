@@ -54,6 +54,7 @@ defmodule ElixirGateway.MixProject do
       {:yaml_elixir, "~> 2.9"},
       {:bypass, "~> 2.1", only: :test},
       {:mock, "~> 0.3.0", only: :test},
+      {:meck, "~> 1.2", only: :test, override: true},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:k6, "~> 0.2.1"}
     ]

@@ -113,9 +113,6 @@ defmodule ElixirGatewayWeb.HealthController do
 
         {:deny, _retry_after} ->
           %{status: "healthy", message: "Rate limiter functional (denied as expected)"}
-
-        _ ->
-          %{status: "degraded", message: "Rate limiter response unexpected"}
       end
     rescue
       _ ->
