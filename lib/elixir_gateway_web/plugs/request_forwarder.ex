@@ -17,6 +17,7 @@ defmodule ElixirGatewayWeb.Plugs.RequestForwarder do
   # the response; replying with a stale conn makes it consume the next
   # keep-alive request instead.
   @body_conn_key {__MODULE__, :body_conn}
+  @hex_chars ~c"0123456789abcdefABCDEF"
 
   def init(opts), do: opts
 
@@ -115,20 +116,23 @@ defmodule ElixirGatewayWeb.Plugs.RequestForwarder do
         |> send_resp(status, body)
         |> halt()
 
+      # Disconnected peers are already routed away by LoadDistributionRouter's
+      # health failover, so this one went down after routing, possibly mid-call.
+      # It may already have sent the request to its backend, so running it here
+      # could execute it twice. Never fall back.
       {:error, :node_down} ->
         duration = System.monotonic_time() - start_time
         duration_ms = System.convert_time_unit(duration, :native, :millisecond)
         emit_rpc_telemetry(node, :nodedown, duration)
 
-        Logger.warning(
-          "Load distributor: Remote node down (#{node}), falling back to local processing (attempt took #{duration_ms}ms)"
+        Logger.error(
+          "Load distributor: Remote node #{node} went down during the request (after #{duration_ms}ms), returning 502"
         )
 
-        if Config.load_distribution_enabled?() do
-          ElixirGateway.Cluster.LoadDistributor.record_request(node())
-        end
-
-        process_locally(conn, [])
+        conn
+        |> put_resp_content_type("application/json")
+        |> send_resp(502, Jason.encode!(%{error: "Service unavailable"}))
+        |> halt()
 
       {:error, reason} ->
         duration = System.monotonic_time() - start_time
@@ -269,14 +273,34 @@ defmodule ElixirGatewayWeb.Plugs.RequestForwarder do
   end
 
   defp build_target_url(base_url, path, query_string) do
-    url = base_url <> path
+    url = base_url <> encode_target(path)
 
     if query_string != "" do
-      url <> "?" <> query_string
+      url <> "?" <> encode_target(query_string)
     else
       url
     end
   end
+
+  # Clients may send raw bytes Mint refuses in a request target (`?tag=energético`,
+  # spaces, backticks). Percent-encode them, keeping valid `%XX` escapes as they are
+  # so already-encoded URLs are never double-encoded. Mirrors Mint's own check.
+  defp encode_target(target), do: encode_target(target, [])
+
+  defp encode_target(<<?%, a, b, rest::binary>>, acc)
+       when a in @hex_chars and b in @hex_chars do
+    encode_target(rest, [acc, ?%, a, b])
+  end
+
+  defp encode_target(<<char, rest::binary>>, acc) do
+    if URI.char_unescaped?(char) do
+      encode_target(rest, [acc, char])
+    else
+      encode_target(rest, [acc, ?%, Base.encode16(<<char>>)])
+    end
+  end
+
+  defp encode_target(<<>>, acc), do: IO.iodata_to_binary(acc)
 
   defp prepare_headers(conn) do
     # Filter out hop-by-hop headers and connection-specific headers

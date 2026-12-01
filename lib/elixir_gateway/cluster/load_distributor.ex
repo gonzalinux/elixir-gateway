@@ -438,6 +438,9 @@ defmodule ElixirGateway.Cluster.LoadDistributor do
     end
   end
 
+  # A request without a resolved host (no :service_key) must not crash the GenServer
+  defp service_key_matches?(_key, host) when not is_binary(host), do: false
+
   defp service_key_matches?(key, host) do
     cond do
       key == host ->

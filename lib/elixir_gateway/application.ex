@@ -48,7 +48,7 @@ defmodule ElixirGateway.Application do
         {DNSCluster, query: Application.get_env(:elixirgateway, :dns_cluster_query) || :ignore},
         {Phoenix.PubSub, name: ElixirGateway.PubSub},
         # Start Finch for HTTP client
-        {Finch, name: ElixirGateway.Finch},
+        {Finch, name: ElixirGateway.Finch, pools: finch_pools()},
         {Finch, name: ElixirGateway.HealthFinch, pools: %{default: [size: 5]}},
         # Runs health check requests so ServiceHealth never blocks on them
         {Task.Supervisor, name: ElixirGateway.Cluster.ServiceHealth.TaskSupervisor},
@@ -73,6 +73,15 @@ defmodule ElixirGateway.Application do
     # for other strategies and supported options
     opts = [strategy: :one_for_one, name: ElixirGateway.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  # Pool options for the forwarding client, from `config :elixirgateway, :finch`.
+  # `conn_max_idle_time` must stay below the backends' keep-alive timeout (60s on
+  # Bandit/Cowboy) so an idle connection is never reused just as the backend closes it.
+  defp finch_pools do
+    :elixirgateway
+    |> Application.get_env(:finch, [])
+    |> Keyword.get(:pools, %{default: [size: 50, conn_max_idle_time: 30_000]})
   end
 
   # Tell Phoenix to update the endpoint configuration

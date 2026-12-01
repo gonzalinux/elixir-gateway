@@ -52,6 +52,8 @@ Internet → Bot Blocker → Rate Limiter → WebSocket Upgrade Check → Domain
   - Multipart form data handling
   - Extended timeouts (40 seconds for large transfers)
   - RPC forwarding to remote nodes when load distribution is enabled (this path still buffers the full body, as it must be serialized over Erlang RPC)
+  - Never retries a failed request (not even GETs, which may have side effects): the client decides whether to resend
+  - Percent-encodes bytes Mint rejects in the path and query (raw UTF-8 like `?tag=energético`, spaces), keeping existing `%XX` escapes so nothing is double-encoded
 - **`WebSocketUpgradePlug`** - Detects and handles WebSocket upgrade requests
 - **`MetricsAuthPlug`** - Protects `/metrics` endpoint with authentication
 
@@ -83,7 +85,7 @@ Internet → Bot Blocker → Rate Limiter → WebSocket Upgrade Check → Domain
 - Dynamic adjustment: Automatically recalculates weights when nodes connect/disconnect
 - Session affinity: Maintains sticky sessions across requests
 - RPC forwarding: Transparent request forwarding to remote nodes via Erlang RPC
-- Graceful degradation: Falls back to local processing if remote node is down
+- Graceful degradation: sessions pinned to a disconnected peer are rerouted by health failover (see Service Health below); a peer that goes down mid-request returns 502 and is never re-run locally, since it may already have reached the backend
 - Flexible scaling: Add/remove nodes without reconfiguration (they auto-share weights via RPC)
 
 **Configuration**:
@@ -112,7 +114,7 @@ export MIN_REQ_THRESHOLD=20
    - Above threshold: New sessions distributed based on weights via RPC
    - Existing sessions: Routed to assigned node (affinity preserved)
 3. Secondary nodes process forwarded requests via RPC calls
-4. If secondary is down: Automatic fallback to local processing
+4. If secondary is down: health failover reroutes its sessions before forwarding; requests already in flight to it get a 502 (never re-run locally)
 
 **Monitoring**:
 - `elixirgateway_load_distribution_request_total{target_node}` - Requests per node
@@ -150,7 +152,7 @@ export MIN_REQ_THRESHOLD=20
 - **Failover rules** (`LoadDistributionRouter.maybe_failover_with_health/2`), applied after normal routing, **only when load distribution is enabled** (it needs `LoadDistributor` for `node_has_service?/2`, which isn't started otherwise):
   - Target healthy → unchanged
   - Local down → first peer (`Node.list()`) that is healthy **and** has the service (`LoadDistributor.node_has_service?/2`) → `{:remote, peer}`
-  - Pinned peer down → local if healthy, else another healthy peer
+  - Pinned peer down **or disconnected** (not in `Node.list()`) → local if healthy, else another healthy peer. Disconnected must be checked explicitly: ServiceHealth drops a peer's rows on `:nodedown`, and a missing row means healthy
   - Down everywhere → `:local`
   - Sessions are **not** re-registered on failover, so traffic returns to the original node once it recovers
 - **Known limits**:

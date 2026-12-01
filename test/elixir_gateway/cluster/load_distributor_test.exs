@@ -236,6 +236,13 @@ defmodule ElixirGateway.Cluster.LoadDistributorTest do
       assert LoadDistributor.node_has_service?(node(), "sub.wildcard.com")
     end
 
+    test "returns false for a nil host without crashing" do
+      pid = Process.whereis(LoadDistributor)
+
+      refute LoadDistributor.node_has_service?(node(), nil)
+      assert Process.whereis(LoadDistributor) == pid
+    end
+
     test "returns true when default_any is configured" do
       assert LoadDistributor.node_has_service?(node(), "unknown.host.com")
     end

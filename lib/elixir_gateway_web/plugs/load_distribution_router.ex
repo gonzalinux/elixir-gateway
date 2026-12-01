@@ -46,8 +46,10 @@ defmodule ElixirGatewayWeb.Plugs.LoadDistributionRouter do
 
     destination =
       case target do
+        # A disconnected peer has no health rows (missing = healthy), so check
+        # the connection too: sticky sessions keep pointing at dead peers
         {:remote, remote_node} ->
-          case ServiceHealth.healthy?(service_key, remote_node) do
+          case remote_node in peers and ServiceHealth.healthy?(service_key, remote_node) do
             true ->
               remote_node
 

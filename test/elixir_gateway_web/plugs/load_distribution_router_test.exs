@@ -75,7 +75,9 @@ defmodule ElixirGatewayWeb.Plugs.LoadDistributionRouterTest do
       assert conn2.assigns[:target_node] == :local
     end
 
-    test "assigns {:remote, node} for existing remote session" do
+    # The fake peer is not connected, so health failover moves the request back
+    # here. Routing to a connected remote peer is covered in "health failover".
+    test "fails over an existing session pinned to a disconnected peer" do
       # Manually register a session on a fake remote node
       # Note: IP must be a string since get_client_ip converts it with :inet.ntoa
       key = {"127.0.0.1", "remote-session-456"}
@@ -92,10 +94,13 @@ defmodule ElixirGatewayWeb.Plugs.LoadDistributionRouterTest do
         |> Map.put(:remote_ip, {127, 0, 0, 1})
         |> Plug.Conn.fetch_cookies()
         |> Plug.Conn.put_req_header("x-session-id", "remote-session-456")
+        |> Plug.Conn.assign(:service_key, "remote-session.test")
 
       conn = LoadDistributionRouter.call(conn, [])
 
-      assert conn.assigns[:target_node] == {:remote, remote_node}
+      assert conn.assigns[:target_node] == :local
+      # The session stays pinned, so traffic returns once the peer reconnects
+      assert :ets.lookup(:elixirgateway_sticky_sessions, key) |> hd() |> elem(1) == remote_node
     end
 
     test "routes new session when above threshold" do
@@ -373,6 +378,29 @@ defmodule ElixirGatewayWeb.Plugs.LoadDistributionRouterTest do
       mark_down(node(), key)
 
       assert failover(routed(key, {:remote, peer_a}), [peer_a]).assigns.target_node == :local
+    end
+
+    # A disconnected peer has no health rows, so it would otherwise look healthy
+    test "pinned peer disconnected: falls back to the healthy local node", %{
+      key: key,
+      peer_a: peer_a
+    } do
+      register_peer(peer_a, [key])
+
+      assert failover(routed(key, {:remote, peer_a}), []).assigns.target_node == :local
+    end
+
+    test "pinned peer disconnected and local down: moves to another healthy peer", %{
+      key: key,
+      peer_a: peer_a,
+      peer_b: peer_b
+    } do
+      register_peer(peer_b, [key])
+      mark_down(node(), key)
+
+      conn = failover(routed(key, {:remote, peer_a}), [peer_b])
+
+      assert conn.assigns.target_node == {:remote, peer_b}
     end
 
     test "only the failing service fails over", %{key: key, peer_a: peer_a} do

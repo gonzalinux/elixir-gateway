@@ -47,7 +47,7 @@ config :phoenix, :json_library, Jason
 config :elixirgateway, :finch,
   name: ElixirGateway.Finch,
   pools: %{
-    :default => [size: 25, max_idle_time: 30_000]
+    :default => [size: 50, conn_max_idle_time: 30_000]
   }
 
 # Configure Hammer for rate limiting

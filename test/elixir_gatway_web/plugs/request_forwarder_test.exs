@@ -465,6 +465,128 @@ defmodule ElixirGatewayWeb.Plugs.RequestForwarderTest do
     end
   end
 
+  describe "non-ASCII and unsafe characters in the URL" do
+    test "percent-encodes raw UTF-8 and spaces in path and query", %{
+      conn: conn,
+      bypass: bypass,
+      target_url: target_url
+    } do
+      Bypass.expect_once(bypass, "GET", "/blog/caf%C3%A9", fn conn ->
+        assert conn.query_string == "tag=Ahorro%20energ%C3%A9tico&q=a%20b"
+        Plug.Conn.resp(conn, 200, "ok")
+      end)
+
+      conn =
+        conn
+        |> assign(:target_url, target_url)
+        |> assign(:original_host, "api.example.com")
+        |> Map.put(:request_path, "/blog/café")
+        |> Map.put(:query_string, "tag=Ahorro%20energético&q=a b")
+        |> RequestForwarder.call([])
+
+      assert conn.status == 200
+    end
+
+    test "keeps already-encoded URLs unchanged and encodes a stray %", %{
+      conn: conn,
+      bypass: bypass,
+      target_url: target_url
+    } do
+      Bypass.expect_once(bypass, "GET", "/blog/caf%C3%A9", fn conn ->
+        assert conn.query_string == "tag=energ%c3%a9tico&discount=50%25"
+        Plug.Conn.resp(conn, 200, "ok")
+      end)
+
+      conn =
+        conn
+        |> assign(:target_url, target_url)
+        |> assign(:original_host, "api.example.com")
+        |> Map.put(:request_path, "/blog/caf%C3%A9")
+        |> Map.put(:query_string, "tag=energ%c3%a9tico&discount=50%")
+        |> RequestForwarder.call([])
+
+      assert conn.status == 200
+    end
+  end
+
+  describe "remote target node down" do
+    test "returns 502 without running the request locally", %{
+      bypass: bypass,
+      target_url: target_url
+    } do
+      # Fails the test if the local backend receives the request
+      Bypass.down(bypass)
+
+      conn =
+        Plug.Test.conn(:put, "/api/users/1", ~s({"name":"Jane"}))
+        |> assign(:target_url, target_url)
+        |> assign(:original_host, "api.example.com")
+        |> assign(:target_node, {:remote, :"not_connected@127.0.0.1"})
+        |> put_req_header("content-type", "application/json")
+        |> RequestForwarder.call([])
+
+      assert conn.status == 502
+    end
+  end
+
+  # The gateway never retries: a backend that closes without answering may still
+  # have acted on the request (even a GET), so only the client can decide to resend.
+  describe "backend closing the connection before responding" do
+    test "returns 502 without retrying, even for GET", %{conn: conn} do
+      backend_url = start_closing_backend(close_first: 1)
+
+      conn =
+        conn
+        |> assign(:target_url, backend_url)
+        |> assign(:original_host, "api.example.com")
+        |> Map.put(:request_path, "/ping")
+        |> Map.put(:query_string, "")
+        |> RequestForwarder.call([])
+
+      assert conn.status == 502
+      assert_received {:backend_request, 1, "GET /ping"}
+      refute_received {:backend_request, 2, _}
+    end
+  end
+
+  # Raw HTTP/1.1 backend: the first `close_first` connections read the request
+  # and close without answering, later ones answer "pong". Every request is
+  # reported to the test process as {:backend_request, n, "METHOD /path"}.
+  defp start_closing_backend(close_first: close_first) do
+    test_pid = self()
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    accept_loop = fn accept_loop, n ->
+      case :gen_tcp.accept(listen) do
+        {:ok, socket} ->
+          {:ok, request} = :gen_tcp.recv(socket, 0, 5_000)
+          [request_line | _] = String.split(request, "\r\n")
+          [method, path | _] = String.split(request_line, " ")
+          send(test_pid, {:backend_request, n, "#{method} #{path}"})
+
+          if n > close_first do
+            :gen_tcp.send(
+              socket,
+              "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\npong"
+            )
+          end
+
+          :gen_tcp.close(socket)
+          accept_loop.(accept_loop, n + 1)
+
+        {:error, _} ->
+          :ok
+      end
+    end
+
+    pid = spawn_link(fn -> accept_loop.(accept_loop, 1) end)
+    :ok = :gen_tcp.controlling_process(listen, pid)
+    on_exit(fn -> Process.exit(pid, :kill) end)
+
+    "http://127.0.0.1:#{port}"
+  end
+
   defp recv_until(socket, suffix, acc \\ "") do
     if String.ends_with?(acc, suffix) do
       acc
