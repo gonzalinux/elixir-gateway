@@ -1,6 +1,6 @@
 ARG MIX_ENV=prod
 
-FROM hexpm/elixir:1.17.3-erlang-27.1.2-alpine-3.20.3 AS builder
+FROM hexpm/elixir:1.20.4-erlang-29.1.2-alpine-3.24.3 AS builder
 
 ARG MIX_ENV
 ENV MIX_ENV=${MIX_ENV}
@@ -27,7 +27,7 @@ COPY priv priv
 RUN mix compile && mix release && \
     elixirc priv/static_epmd/static_epmd.ex -o priv/static_epmd/
 
-FROM alpine:3.20.3
+FROM alpine:3.24.3
 
 ARG MIX_ENV=prod
 
