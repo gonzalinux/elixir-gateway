@@ -164,7 +164,7 @@ export MIN_REQ_THRESHOLD=20
   - `elixirgateway_service_health_transition_total{service, to}` - Status flips (`to` = `ok` | `ko`)
   - `elixirgateway_service_health_failover_total{service_key, to}` - Requests rerouted by failover, by target node
   - Counters only appear after their first event
-- Plan and remaining work: `docs/service-health-plan.md`
+- Plan and remaining work: `spikes/service-health-plan.md`
 
 #### Monitoring
 - **PromEx integration** with custom gateway metrics
@@ -226,11 +226,11 @@ BOT_BLOCK_DURATION=3600
 ### Key Dependencies
 - **Phoenix 1.7.21** - Web framework
 - **Bandit 1.5** - HTTP server
-- **Finch 0.19** - HTTP client for request forwarding
+- **Finch 0.23** - HTTP client for request forwarding
 - **Gun 2.0** - HTTP/WebSocket client for WebSocket proxying
-- **Hammer 6.1** - Rate limiting
+- **Hammer 7.0** - Rate limiting
 - **PromEx 1.9** - Prometheus metrics
-- **SiteEncrypt 0.7** - Automatic SSL certificate management
+- **YamlElixir 2.9** - YAML configuration (`gateway.yaml`)
 - **Bypass 2.1** - HTTP client mocking for tests
 
 ### Testing Patterns
@@ -261,9 +261,8 @@ end
   unless intentionally load testing against it.
 
 ### SSL/TLS Management
-- **SiteEncrypt** integration for automatic Let's Encrypt certificates
-- Environment-based configuration (dev/staging/prod)
-- Manual SSL configuration support
+- **Certbot + CertStore** for automatic Let's Encrypt certificates (HTTP-01 webroot and Cloudflare DNS-01 wildcards)
+- SNI-based dynamic certificate loading from ETS (`ElixirGateway.CertStore.sni_fun/1`), with `priv/certs/` fallback in dev/test
 
 #### Role Detection
 All subsystems (cert renewal, cert sync, DNS failover, IP change detection) share a single source of truth: **`ElixirGateway.Cluster.Role.primary?/0`**.
@@ -296,20 +295,17 @@ Never re-implement role detection inline — always call `ElixirGateway.Cluster.
 #### Distributed Cluster SSL Behavior
 **IMPORTANT:** Certificate challenges are role-aware to prevent multiple nodes from attempting Let's Encrypt ACME challenges:
 
-- **Primary nodes** (`IS_PRIMARY` not set, or peers/DNS failover configured):
-  - Run SiteEncrypt with full ACME challenge capability
-  - Generate Let's Encrypt certificates automatically via `CertbotRunner`
+- **Primary nodes** (`Role.primary?() == true`):
+  - Issue and renew Let's Encrypt certificates via `CertbotRunner` (startup + daily `CertRenewal` job)
   - Broadcast **all** certificates (both HTTP-01 and DNS-01 wildcard) to secondary nodes via Erlang RPC:
     - **Automatically** when new certificates are generated
-    - **Automatically** when a secondary node connects to the cluster (3-second delay to ensure SiteEncrypt initialization completes)
+    - **Automatically** when a secondary node connects to the cluster
   - Monitor node connections to ensure new peers receive all existing certificates
 
 - **Secondary nodes** (`IS_PRIMARY=false`):
-  - Run SiteEncrypt in **manual mode** with empty domains
-  - **DO NOT** attempt ACME challenges (prevents rate limiting issues)
+  - Skip `CertRenewal` / `CertbotRunner` (prevents ACME race conditions and rate limit issues)
   - Receive certificates from primary via `CertificateManager` cluster sync
-  - Certificates written to same `SITE_ENCRYPT_DB` path and loaded automatically
-  - Automatically receive certificates upon connecting to primary (no manual sync needed)
+  - Certificates written to local certbot config dir and reloaded into `CertStore` automatically
 
 **Configuration:**
 ```bash

@@ -1,5 +1,7 @@
 # Service Health Checks & Failover — Plan
 
+> Status: **implemented** (steps 0–7 shipped on `main`; see "Left for later" for remaining polish).
+
 Goal: ping the health endpoint of every service that opts in every ~1.5s. When a service is down on
 this node but healthy on a peer, route its requests to the peer.
 

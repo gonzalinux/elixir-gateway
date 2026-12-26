@@ -1,337 +1,164 @@
-# Elixir-Gateway Setup Guide
+# Setup Guide
 
-Complete configuration and deployment instructions for Elixir-Gateway.
+This guide covers configuring and running ElixirGateway locally and in production.
 
-## Configuration
+## Configuring Services (`gateway.yaml`)
 
-### Domain Mapping
-Edit your configuration file to map domains to internal services:
+All routing, SSL, timeouts, health checks, and DDNS settings live in one YAML file. By default the gateway reads `priv/gateway.yaml`, or you can set `GATEWAY_CONFIG_FILE=/path/to/gateway.yaml`.
 
-```elixir
-config :elixirgateway, :gateway,
-  services: %{
-    "api.example.com" => "http://192.168.1.10:8080",
-    "admin.example.com" => "https://192.168.1.11:8443"
-  },
-  rate_limit: [
-    user_requests_per_minute: 100,
-    ip_requests_per_minute: 500,
-    cleanup_interval: :timer.minutes(1)
-  ]
+Start from `priv/gateway.yaml.example`:
+
+```yaml
+# Default backend request timeout in seconds (applies if a service doesn't set one)
+timeout: 30
+
+services:
+  myapp:
+    target: http://192.168.1.10:4000
+    timeout: 10
+    health_path: /health
+    domains:
+      - myapp.com
+      - name: "*.myapp.com"
+        dns_challenge: true
+    ssl: true
+    ddns:
+      provider: namecheap      # "namecheap" (default) or "cloudflare"
+      record: "@"
+      domain: myapp.com
+      token: "${MYAPP_DDNS_TOKEN}"
+    paths:
+      "^/uploads":
+        POST:
+          timeout: 60
+
+  # Catch-all for unmatched hosts
+  default:
+    target: http://localhost:8000
+    domains:
+      - default
+    ssl: false
 ```
 
-### SSL/TLS Configuration
+### Key rules in `gateway.yaml`
 
-Elixir-Gateway provides flexible SSL certificate management suitable for Docker deployments and traditional servers.
+- **Secrets**: Any string value can use `${ENV_VAR_NAME}`. If the variable is missing, the gateway refuses to start instead of failing silently later.
+- **Domains**: Exact hostnames (`api.example.com`), wildcards (`*.example.com`), and `default` (catch-all, stored internally as `default_any`).
+- **SSL**:
+  - `ssl: true` enables certificates and redirects HTTP to HTTPS.
+  - To allow plain HTTP alongside HTTPS, use:
+    ```yaml
+    ssl:
+      enabled: true
+      force_https: false
+    ```
+  - For wildcard certs, mark the domain entry with `dns_challenge: true` (uses Certbot + Cloudflare DNS-01). See [LETSENCRYPT_SETUP.md](LETSENCRYPT_SETUP.md).
+- **Timeouts**: Top-level `timeout` (default `30`s) can be overridden per service, and per path regex + HTTP method under `paths:`.
+- **Health checks** (opt-in): Set `health_path` (e.g. `/health`) on a service to ping `GET <target><health_path>` every 1.5s. Only HTTP `200` counts as healthy. Services without `health_path` are never checked and never fail over. See [CLUSTERING.md](CLUSTERING.md#service-health-and-failover).
+- **Missing file behavior**: If `gateway.yaml` does not exist on disk, the gateway logs an error and falls back to the compile-time defaults in `config/*.exs` (this is mainly so `mix test` can boot without a real file).
 
-#### Production: Automatic SSL Management
-Elixir-Gateway automatically handles SSL certificates in production:
+## Running Locally (Development)
 
-**Default Configuration** (Docker-friendly):
-- Self-signed certificates generated automatically for development/testing
-- No external dependencies required
-- Works out-of-the-box in containerized environments
+```bash
+make setup
+make run
+```
 
-#### Development: Auto-generated Certificates
-In development, SSL certificates are automatically generated - no configuration needed.
+`make run` loads `.env` if present and starts Phoenix via `script/run_server.sh`. Default dev ports are:
+- HTTP: `4004`
+- HTTPS: `4003` (uses self-signed fallback certs in `priv/certs/`)
+
+You can override ports with `HTTP_PORT` and `HTTPS_PORT`.
+
+Test a proxied request:
+```bash
+curl -H "Host: myapp.com" http://localhost:4004/some-path
+```
+
+## Running in Production
+
+The recommended way is Docker Compose (see [DOCKER.md](DOCKER.md)). At minimum, production requires:
+
+```bash
+SECRET_KEY_BASE=$(mix phx.gen.secret)
+LETSENCRYPT_EMAIL="you@yourdomain.com"   # required if any service has ssl: true
+```
+
+Common optional settings:
+```bash
+PHX_HOST="0.0.0.0"
+HTTP_PORT="4000"
+HTTPS_PORT="4001"
+METRICS_AUTH_TOKEN="$(mix phx.gen.secret)"
+```
+
+See [ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md) for the full list.
+
+## Proxying Behavior
+
+### Streaming & Large Uploads
+
+- Request bodies up to **20MB** are supported and streamed to the backend in **1MB** chunks (15s timeout per chunk). Small bodies that fit in one chunk are sent as a single binary.
+- Backend responses are streamed back to the client chunk by chunk (empty responses like `204` are sent directly without chunked encoding).
+- Requests are **never retried** on failure (even `GET`s), so the gateway won't accidentally duplicate side effects. The client decides whether to retry.
+- Raw non-ASCII bytes or spaces in URL paths/queries are percent-encoded safely without double-encoding existing `%XX` sequences.
+
+### Headers & CORS
+
+- Hop-by-hop headers are stripped; `X-Forwarded-For` and `X-Forwarded-Proto` are forwarded cleanly.
+- CORS headers from backend services are passed straight through. Configure CORS in each backend service rather than in the gateway.
+
+### WebSockets
+
+WebSocket upgrades are detected automatically on any configured domain — no extra config is needed. See [WebSocket_Proxy_Architecture.md](WebSocket_Proxy_Architecture.md).
+
+## Security
 
 ### Rate Limiting
-Rate limiting is applied per user based on:
-1. `X-User-ID` header (if present)
-2. `Authorization` header (hashed for identification)
-3. Client IP address (fallback)
 
-## Usage
+Every request passes through a dual rate limiter backed by Hammer (ETS):
+1. **Per-user limit** (`RATE_LIMIT_USER`, default `100` req/min). User identity is picked in order: `X-User-ID` header → hashed `Authorization` header → client IP.
+2. **Per-IP limit** (`RATE_LIMIT_IP`, default `500` req/min). Catches abuse when many users or tokens come from one IP.
 
-### HTTP Requests
-All HTTP requests are automatically proxied:
-```bash
-curl -H "Host: api.example.com" http://localhost:4000/users
-# Routes to: http://192.168.1.10:8080/users
-```
+Exceeding either limit returns HTTP `429`.
 
-### File Uploads
-The gateway supports large file uploads with the following limits:
-- **Maximum file size**: 20MB
-- **Chunk size**: 1MB per read operation
-- **Timeout**: 15 seconds per chunk, 40 seconds total
-- **Supported formats**: Multipart form data, JSON, binary
+For load testing, you can set `RATE_LIMIT_BYPASS_TOKEN`. Requests sending that exact value in the `x-ratelimit-bypass-token` header skip rate limiting (the bypass is logged). Leave this unset in production unless you are actively running a load test.
 
-Example file upload:
-```bash
-curl -X POST \
-  -H "Host: api.example.com" \
-  -F "file=@large-file.pdf" \
-  http://localhost:4000/upload
-```
+### Bot Blocker
 
-### WebSocket Connections
-WebSocket connections via `/socket` endpoint:
-```javascript
-const socket = new Phoenix.Socket("/socket", {
-  params: { host: "api.example.com" }
-})
-```
+Enabled by default (`BOT_BLOCKER_ENABLED=true`). Immediately blocks IPs for `BOT_BLOCK_DURATION` seconds (default `3600`) with HTTP `403` when they probe common exploit paths (`.php`, `.asp`, `wp-admin`, `phpmyadmin`, `.env`, `.git`, etc.). Blocks live in ETS and reset on restart.
 
-## Monitoring & Metrics
+## Health Checks & Monitoring
 
-Access monitoring interfaces:
-- **Prometheus metrics**: `http://localhost:4000/metrics`
-  - Protected by Bearer token authentication (if `METRICS_AUTH_TOKEN` is set)
-  - Protected by IP-based authentication (private networks only, if no token is set)
-- **LiveDashboard**: `http://localhost:4000/dev/dashboard` (development only)
+### Gateway Health Endpoints
 
-### Metrics Authentication
+| Endpoint | Purpose |
+|----------|---------|
+| `GET /health` | Overall health (ETS tables, rate limiter, config loaded) |
+| `GET /health/ready` | Readiness probe (`200` if config & services are loaded, else `503`) |
+| `GET /health/live` | Liveness probe (always `200` while the BEAM is up) |
 
-**Token-based (Recommended for Production):**
-```bash
-# Generate and set a token
-export METRICS_AUTH_TOKEN="$(mix phx.gen.secret)"
+### Prometheus Metrics (`/metrics`)
 
-# Access metrics
-curl -H "Authorization: Bearer your-token" https://gateway.com/metrics
-```
+Metrics are exposed by PromEx at `/metrics`:
+- If `METRICS_AUTH_TOKEN` is set, requests must include `Authorization: Bearer <token>`.
+- If unset, only private network IPs (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are allowed.
 
-**IP-based (Default):**
-- Allows access only from private network IPs (10.x.x.x, 192.168.x.x, 172.16-31.x.x, 127.x.x.x)
-- No token required when accessing from internal networks
+Includes HTTP request counts/latencies (with bounded `host` labels so bot scans can't blow up cardinality), rate limit violations, cluster peer status, DNS failover state, session count, load distribution weights/RPC latency, and per-service health metrics.
 
-Available metrics:
-- Request counts and response times by domain, path, and host
-- Rate limiting violations
-- Connection pool status
-- SSL certificate status
-- Cluster health (if clustering enabled)
-- Session registry statistics
-- Finch HTTP client metrics
+Ready-to-import Grafana dashboards are in `grafana/`.
 
-## Security Configuration
+### Cluster Admin UI (`/admin/cluster`)
 
-### Rate Limiting
-Configure rate limits per user:
-```elixir
-config :elixirgateway, :gateway,
-  rate_limit: [
-    user_requests_per_minute: 100,
-    ip_requests_per_minute: 500,
-    cleanup_interval: :timer.minutes(1)
-  ]
-```
+Uses the same authentication as `/metrics`. Shows connected peers, failover state, and lets you trigger a manual DNS failover (`POST /admin/cluster/failover`).
 
-### Headers & Security
-- All headers are properly sanitized during proxying
-- No sensitive information is logged
-- End-to-end connection security maintained
-- CORS headers passed through from backend services
+### Structured Logging
 
-### Environment Variables for Production
-
-**Required for Production:**
-```bash
-# Generate a secret key for production
-export SECRET_KEY_BASE=$(mix phx.gen.secret)
-
-# Optional: Set custom host and ports
-export PHX_HOST="yourdomain.com"
-export HTTP_PORT="4000"
-export HTTPS_PORT="4001"
-
-# For Let's Encrypt SSL
-export LETSENCRYPT_DOMAINS="api.yourdomain.com,service1.yourdomain.com"
-export LETSENCRYPT_EMAIL="admin@yourdomain.com"
-```
-
-**All Available Environment Variables:**
-
-| Variable | Description | Example | Required |
-|----------|-------------|---------|----------|
-| `SECRET_KEY_BASE` | Secret key for signing cookies and tokens | `mix phx.gen.secret` | Yes (prod) |
-| `PHX_HOST` | Host for the Phoenix endpoint | `api.yourdomain.com` | Yes (prod) |
-| `HTTP_PORT` | HTTP port for ACME challenges | `4000` | Optional (default: 4004 dev, 4000 prod) |
-| `HTTPS_PORT` | HTTPS port for secure traffic | `4001` | Optional (default: 4003 dev, 4001 prod) |
-| `DNS_CLUSTER_QUERY` | DNS cluster query for distributed deployment | `api.cluster.local` | Optional |
-| `LETSENCRYPT_DOMAINS` | Domains for SSL certificates | `api.example.com,app.example.com` | Required for SSL |
-| `LETSENCRYPT_EMAIL` | Email for Let's Encrypt registration | `admin@example.com` | Required for SSL |
-| `LETSENCRYPT_STAGING` | Use Let's Encrypt staging environment | `true` | Optional |
-
-**Security Note:**
-- Development uses a hardcoded `secret_key_base` for convenience
-- Production requires `SECRET_KEY_BASE` environment variable for security
-- Never use development secrets in production environments
-
-## Health Check Endpoints
-
-Elixir-Gateway provides health check endpoints for load balancers and monitoring:
-
-| Endpoint | Purpose | Use Case |
-|----------|---------|----------|
-| `/health` | General health check | Load balancer health checks |
-| `/health/ready` | Readiness probe | Kubernetes readiness probe |
-| `/health/live` | Liveness probe | Kubernetes liveness probe |
-
-### Health Check Responses
-
-**Healthy response (200):**
-```json
-{
-  "status": "healthy",
-  "timestamp": "2024-01-01T00:00:00Z",
-  "version": "1.0.0",
-  "uptime": 3600,
-  "checks": {
-    "overall": "healthy",
-    "database": {"status": "healthy", "message": "ETS tables available"},
-    "rate_limiter": {"status": "healthy", "message": "Rate limiter functional"},
-    "configuration": {"status": "healthy", "message": "Gateway configuration valid"}
-  }
-}
-```
-
-## CORS Configuration
-
-Elixir-Gateway handles CORS through the backend services it proxies to. However, you can configure CORS at the gateway level for additional control.
-
-### Backend Service CORS (Recommended)
-
-The recommended approach is to configure CORS in your backend services:
-
-```elixir
-# In your backend Phoenix application
-config :cors_plug,
-  origin: ["https://yourdomain.com", "https://app.yourdomain.com"],
-  max_age: 86400,
-  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
-```
-
-### Gateway-Level CORS (Advanced)
-
-For gateway-level CORS control, add a CORS plug to your pipeline:
-
-1. **Add cors_plug dependency:**
-   ```elixir
-   # mix.exs
-   defp deps do
-     [
-       {:cors_plug, "~> 3.0"}
-     ]
-   end
-   ```
-
-2. **Configure CORS plug:**
-   ```elixir
-   # lib/elixir_gateway_web/router.ex
-   pipeline :cors do
-     plug CORSPlug,
-       origin: [
-         "https://yourdomain.com",
-         "https://app.yourdomain.com",
-         ~r/https:\/\/.*\.yourdomain\.com$/
-       ],
-       max_age: 86400,
-       methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"],
-       headers: [
-         "Authorization", "Content-Type", "Accept", "Origin",
-         "User-Agent", "X-Requested-With", "X-CSRF-Token", "X-User-ID"
-       ]
-   end
-   ```
-
-3. **Apply CORS to gateway pipeline:**
-   ```elixir
-   pipeline :gateway do
-     plug :cors  # Add this line
-     plug ElixirGatewayWeb.Plugs.RateLimiter
-     plug ElixirGatewayWeb.Plugs.WebSocketUpgradePlug
-     plug ElixirGatewayWeb.Plugs.DomainRouter
-     plug ElixirGatewayWeb.Plugs.RequestForwarder
-   end
-   ```
-
-### CORS Environment Variables
-
-For dynamic CORS configuration:
-
-```bash
-export CORS_ORIGINS="https://app1.com,https://app2.com"
-export CORS_MAX_AGE="3600"
-export CORS_METHODS="GET,POST,PUT,DELETE,OPTIONS"
-```
+Stdout keeps plain text logs. To also write JSON lines for Grafana Alloy / VictoriaLogs, set `JSON_LOG_PATH`. See [structured-logging.md](structured-logging.md).
 
 ## Troubleshooting
 
-### Common Issues
-
-1. **Port conflicts**: Ensure ports 4000 and 4001 are available
-2. **SSL certificate issues**: Check certificate storage directory permissions
-3. **Rate limiting**: Verify ETS tables are created properly
-4. **WebSocket connections**: Check the `:websocket` settings (upgrade timeout, reconnect) and that the backend accepts the upgrade
-
-### SSL Certificate Management
-
-#### Reverting to Certbot (Let's Encrypt)
-
-If you encounter SSL certificate issues with the default setup, you can revert to using certbot for Let's Encrypt certificate management:
-
-**Prerequisites**: Install certbot on your system:
-```bash
-# Install certbot using the Makefile
-make install-certbot
-
-# Or install manually (visit https://certbot.eff.org/instructions for your OS)
-```
-
-**Configuration**: Update your endpoint configuration to use SiteEncrypt with Let's Encrypt:
-
-1. **Update config/prod.exs**:
-```elixir
-# Configure the endpoint for HTTPS with Let's Encrypt
-config :elixirgateway, ElixirGatewayWeb.Endpoint,
-  https: [
-    port: 4001,
-    ip: {0, 0, 0, 0},
-    cipher_suite: :strong,
-    # SiteEncrypt will automatically provide these
-    keyfile: {SiteEncrypt, {:pem_encoder, :key}},
-    certfile: {SiteEncrypt, {:pem_encoder, :cert}}
-  ],
-  http: [ip: {0, 0, 0, 0}, port: 4000],
-  server: true,
-  check_origin: false
-
-# SiteEncrypt configuration
-config :site_encrypt, ElixirGateway.SiteEncrypt,
-  endpoint: ElixirGatewayWeb.Endpoint
-```
-
-2. **Set required environment variables**:
-```bash
-export LETSENCRYPT_DOMAINS="api.yourdomain.com,service1.yourdomain.com"
-export LETSENCRYPT_EMAIL="admin@yourdomain.com"
-export LETSENCRYPT_STAGING="true"  # Use staging for testing
-```
-
-3. **See complete setup**: Refer to [LETSENCRYPT_SETUP.md](LETSENCRYPT_SETUP.md) for detailed Let's Encrypt configuration.
-
-### Debug Mode
-
-Enable debug logging for troubleshooting:
-
-```bash
-export LOG_LEVEL=debug
-mix phx.server
-```
-
-### Health Check Debugging
-
-Check specific health endpoints:
-
-```bash
-# General health
-curl http://localhost:4000/health
-
-# Readiness probe
-curl http://localhost:4000/health/ready
-
-# Liveness probe
-curl http://localhost:4000/health/live
-```
+- **Port already in use**: Change `HTTP_PORT` / `HTTPS_PORT`, or check what's listening with `ss -tulpn`.
+- **Gateway boots with wrong routes**: Check startup logs for `ConfigLoader: loading config from ...`. If it says `no config file found`, verify `GATEWAY_CONFIG_FILE` or `priv/gateway.yaml`.
+- **SSL cert not issued**: Make sure `LETSENCRYPT_EMAIL` is set, port 80 reaches the gateway for HTTP-01, or `dns_providers/cloudflare.ini` exists for DNS-01 wildcards. See [LETSENCRYPT_SETUP.md](LETSENCRYPT_SETUP.md).
+- **WebSockets disconnecting**: Check `:websocket` settings in `config/config.exs` (`upgrade_timeout` defaults to 30s) and confirm your backend accepts the `Host` and `Origin` headers.

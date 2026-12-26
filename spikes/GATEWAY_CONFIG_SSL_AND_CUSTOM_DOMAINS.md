@@ -2,14 +2,16 @@
 
 ## Overview
 
+> Status: **sections 1 & 2 are DONE on `main`** (`gateway.yaml`, per-domain Certbot HTTP-01 + Cloudflare DNS-01 wildcards, `CertStore` SNI, and Cloudflare DDNS). **Section 3 (runtime custom domains) is not implemented yet.**
+
 This document covers three related changes:
 
-1. **`gateway.yaml`** ✅ — a service-oriented config file that replaces the current flat
+1. **`gateway.yaml`** ✅ — a service-oriented config file that replaces the old flat
    environment variables (`GATEWAY_SERVICES`, `LETSENCRYPT_DOMAINS`, `DDNS_DOMAINS`).
-2. **Per-domain SSL with certbot** — how all domains (owned and custom) get per-domain
+2. **Per-domain SSL with certbot** ✅ — how all domains (owned and custom) get per-domain
    certs via certbot. HTTP-01 (webroot) for regular domains; DNS-01 (Cloudflare plugin)
    for wildcard certs. One tool, one cert directory tree.
-3. **Custom domains for multi-tenant services** — how a service like writeinone.com can
+3. **Custom domains for multi-tenant services** (pending) — how a service like writeinone.com can
    accept user-owned domains, obtain per-domain SSL certs automatically via certbot, and
    route traffic correctly.
 
@@ -17,10 +19,9 @@ This document covers three related changes:
 
 ## ~~1. `gateway.yaml`~~ ✅ DONE
 
-> **Status: DONE** — `gateway.yaml` loader is fully implemented. The file is gitignored
-> (contains DDNS tokens inline; production deployments use `${ENV_VAR}` substitution).
-> The flat env var fallback (`GATEWAY_SERVICES`, `LETSENCRYPT_DOMAINS`, `DDNS_DOMAINS`)
-> remains for backwards compatibility.
+> **Status: DONE** — `gateway.yaml` loader is fully implemented. `GATEWAY_SERVICES` and
+> `LETSENCRYPT_DOMAINS` env vars have been removed (`DDNS_DOMAINS` still works in
+> `runtime.exs` as a fallback). Production deployments use `${ENV_VAR}` substitution for secrets.
 
 The `gateway.yaml` schema, field reference, secret substitution, and env var fallback
 behaviour are as originally specified. `ElixirGateway.ConfigLoader` reads the file at
@@ -40,7 +41,13 @@ domain list, and DDNS config.
 
 ---
 
-## 2. Per-Domain SSL with Certbot
+## ~~2. Per-Domain SSL with Certbot~~ ✅ DONE
+
+> **Status: DONE** — SiteEncrypt is removed; `CertStore`, `CertbotRunner`, `AcmeChallengePlug`,
+> `CertRenewal` (Quantum daily job), `CertificateManager` sync, Cloudflare DNS-01 wildcards
+> (`dns_challenge: true` + `dns_providers/cloudflare.ini`), and Cloudflare DDNS are all shipped on `main`.
+> Actual paths: webroot `/app/certbot/webroot`, Cloudflare creds `/app/certbot/dns_providers/cloudflare.ini`,
+> dev fallback certs `priv/certs/`. See `docs/LETSENCRYPT_SETUP.md` for the live setup guide.
 
 ### Why per-domain certs
 
@@ -377,10 +384,11 @@ no distinction needed since they live in the same directory tree.
    in router (bypasses BotBlocker/RateLimiter), `CertbotRunner` serial queue with Task,
    daily Quantum job checks expiry before queuing. `CertificateManager` updated to sync
    `/app/certbot/config/live/` to secondaries and call `CertStore.reload()` on receipt.
-5. **Cloudflare DDNS module** — small, needed once writeinone.com moves to Cloudflare.
-6. **Wildcard cert setup** — operational step: run certbot with `--dns-cloudflare` for
-   `*.writeinone.com`. Cert lands in same `live/` directory, CertStore picks it up on
-   next reload.
-7. **`CustomDomainRegistry`** — runtime custom domain registration, calls `CertbotRunner`
-   for cert issuance. Extend Quantum renewal job to also scan custom domains expiring
-   within 30 days. See `DYNAMIC_SERVICES_LOW_LEVEL.md` for full spec.
+5. ~~**Cloudflare DDNS module**~~ ✅ **DONE** — `ElixirGateway.Cluster.DDNS.Cloudflare`
+   with `CLOUDFLARE_API_SECRET` and auto-discovered zone IDs.
+6. ~~**Wildcard cert setup**~~ ✅ **DONE** — `CertbotRunner.ensure_wildcard_cert/1` uses
+   `--dns-cloudflare` with `dns_providers/cloudflare.ini`, triggered for domains with
+   `dns_challenge: true` in `gateway.yaml`.
+7. **`CustomDomainRegistry`** (pending) — runtime custom domain registration, calls
+   `CertbotRunner` for cert issuance. Extend Quantum renewal job to also scan custom
+   domains expiring within 30 days. See `DYNAMIC_SERVICES_LOW_LEVEL.md` for full spec.

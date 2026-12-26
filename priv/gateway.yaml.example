@@ -1,17 +1,15 @@
 # gateway.yaml — service-oriented gateway configuration
 #
-# Set GATEWAY_CONFIG_FILE=/path/to/gateway.yaml to use this file.
-# Falls back to priv/gateway.yaml if not set.
+# Set GATEWAY_CONFIG_FILE=/path/to/gateway.yaml to use a custom path.
+# Defaults to priv/gateway.yaml if not set.
 #
-# Secrets: use ${ENV_VAR_NAME} in any value and set the real value in .env.
+# Secrets: use ${ENV_VAR_NAME} in any string value and set the real value in .env.
 # The gateway will refuse to start if a referenced env var is not set.
-#
-# This file replaces GATEWAY_SERVICES, LETSENCRYPT_DOMAINS, and DDNS_DOMAINS
-# env vars. All other env vars (rate limits, cluster config, etc.) are unchanged.
 
 # Default request timeout in seconds, applied to any path/method without a
 # more specific override. Can be overridden per-service or per-path below.
 timeout: 30
+
 services:
   service1:
     timeout: 3.5
@@ -29,45 +27,32 @@ services:
       provider: namecheap
       record: "@"
       domain: service1.com
-      token: "${SEVENEAT_DDNS_TOKEN}"
+      token: "${SERVICE1_DDNS_TOKEN}"
     paths:
       "/whatever/other":
         POST:
           timeout: 30
 
-
+  # SSL only, no DDNS needed
   service2:
     target: http://192.168.2.151:4000
     domains:
-      - "*.service2.com"
-      - service2.com
-    ssl: true
-    ddns:
-      provider: namecheap
-      record: "@"
-      domain: service2.com
-      token: "${EN2FE_DDNS_TOKEN}"
-
-  # SSL only, no DDNS needed
-  service3:
-    target: http://192.168.2.151:4000
-    domains:
-      - blog.service3.site
+      - blog.service2.site
     ssl: true
 
-  # Wildcard cert via DNS-01 (Cloudflare), see GATEWAY_CONFIG_SSL_AND_CUSTOM_DOMAINS.md
-  # writeinone:
+  # Wildcard cert via Cloudflare DNS-01 (requires dns_providers/cloudflare.ini)
+  # and Cloudflare DDNS (requires CLOUDFLARE_API_SECRET env var)
+  # service3:
   #   target: http://192.168.2.151:4000
   #   domains:
-  #     - "*.writeinone.com"
-  #     - writeinone.com
-  #   ssl:
-  #     enabled: true
-  #     wildcard: true
+  #     - name: "*.service3.com"
+  #       dns_challenge: true
+  #     - service3.com
+  #   ssl: true
   #   ddns:
   #     provider: cloudflare
-  #     zone_id: "${WRITEINONE_CF_ZONE_ID}"
-  #     token: "${CF_API_TOKEN}"
+  #     record: "@"
+  #     domain: service3.com
 
   # Catch-all — no SSL needed here, matched domains handle their own certs
   default:

@@ -1,64 +1,84 @@
 # ElixirGateway
+
 [![Elixir CI](https://github.com/gonzalinux/elixir-gateway/actions/workflows/elixir.yml/badge.svg)](https://github.com/gonzalinux/elixir-gateway/actions/workflows/elixir.yml)
 
+A reverse proxy and API gateway built with Elixir, Phoenix, Bandit, and Finch. It sits in front of your internal services and handles domain routing, SSL certificates, rate limiting, bot blocking, WebSockets, and multi-node clustering with failover.
 
+## What it does
 
-A high-performance API Gateway built with Phoenix that provides domain-based routing, rate limiting, SSL/TLS support, WebSocket proxying, and comprehensive monitoring.
-
-## Features
-
-- **Domain-based routing**: Route requests to internal services based on domain
-- **Rate limiting**: 100 requests per minute per user (configurable)
-- **SSL/TLS support**: Automatic Let's Encrypt certificates or manual SSL configuration
-- **WebSocket proxying**: Transparent WebSocket proxying with session preservation
-- **Phoenix LiveView support**: Full support for LiveView applications with session continuity
-- **Large file uploads**: Support for files up to 20MB with chunked reading
-- **Prometheus metrics**: Complete observability with PromEx (path and host labels)
-- **High availability clustering**: Distributed Erlang clustering with automatic failover
-- **High performance**: Uses Finch HTTP client for optimal connection pooling
+- **Domain routing**: Maps domains (including wildcards like `*.example.com` and a `default` catch-all) to internal backends via `gateway.yaml`.
+- **Streaming HTTP proxy**: Uses Finch with connection pooling. Request bodies (up to 20MB) and responses are streamed in chunks instead of buffered in memory. Configurable timeouts per service and per path/method.
+- **WebSocket proxying**: Transparent proxying over Gun (one connection per client socket), with automatic reconnection, message queuing, and Phoenix LiveView support.
+- **Automatic SSL**: Issues and renews Let's Encrypt certificates via Certbot (HTTP-01 for standard domains, DNS-01 via Cloudflare for wildcards) and serves them dynamically via SNI.
+- **Rate limiting & bot blocking**: Dual per-user and per-IP rate limiting (Hammer) plus automatic IP blocking for common vulnerability scanners (`.php`, `wp-admin`, `.env`, etc.).
+- **Clustering & failover** (optional): Encrypted distributed Erlang (TLS 1.2 PSK) with certificate sync, DDNS failover (Namecheap and Cloudflare), active-active weighted load distribution with sticky sessions, and per-service health checks.
+- **Observability**: Prometheus metrics at `/metrics` (PromEx), health endpoints (`/health`, `/health/ready`, `/health/live`), a small cluster admin page at `/admin/cluster`, and optional JSON logs for Grafana Alloy / VictoriaLogs.
 
 ## Quick Start
 
-1. **Setup project**:
+1. **Install dependencies**:
    ```bash
    make setup
    ```
 
-2. **Configure services** in `config/dev.exs`:
-   ```elixir
-   config :elixirgateway, :gateway,
-     services: %{
-       "api.yourdomain.com" => "http://192.168.1.10:8080",
-       "app.yourdomain.com" => "https://192.168.1.11:4000"
-     }
-   ```
+2. **Create `priv/gateway.yaml`** (copy from `priv/gateway.yaml.example`):
+   ```yaml
+   timeout: 30
+   services:
+     myapi:
+       target: http://192.168.1.10:8080
+       domains:
+         - api.yourdomain.com
+       ssl: true
 
-3. **Start the server**:
+     default:
+       target: http://localhost:8000
+       domains:
+         - default
+       ssl: false
+   ```
+   You can also point `GATEWAY_CONFIG_FILE` to a file outside `priv/`.
+
+3. **Run it locally**:
    ```bash
    make run
    ```
+   In development, HTTP listens on port `4004` and HTTPS on `4003` (using the self-signed fallback certs in `priv/certs/`).
+
+   For production with Docker Compose:
+   ```bash
+   make prod
+   ```
+
+## Request Pipeline
+
+```
+Client
+  └─► BotBlocker
+        └─► RateLimiter
+              └─► WebSocketUpgradePlug (upgrades & proxies WS via Gun)
+                    └─► DomainRouter (matches host → target + timeout)
+                          └─► HttpsRedirectPlug (if ssl force_https is on)
+                                └─► LoadDistributionRouter (local or peer, with health failover)
+                                      └─► RequestForwarder (Finch stream or cluster RPC)
+```
+
+Routes handled before the gateway pipeline:
+- `/.well-known/acme-challenge/*` — ACME HTTP-01 challenge responses
+- `/health`, `/health/ready`, `/health/live` — health probes
+- `/metrics` — Prometheus metrics (protected by `METRICS_AUTH_TOKEN` or private-IP check)
+- `/admin/cluster` — cluster status UI and manual failover (same auth as `/metrics`)
+- `/dev/dashboard` — Phoenix LiveDashboard (dev only)
 
 ## Documentation
 
-- [Setup Guide](docs/SETUP.md) - Complete configuration and deployment guide
-- [Clustering Guide](docs/CLUSTERING.md) - High availability clustering with automatic failover
-- [Let's Encrypt Setup](docs/LETSENCRYPT_SETUP.md) - Automatic SSL certificate management
-- [WebSocket Proxy Architecture](docs/WebSocket_Proxy_Architecture.md) - WebSocket proxying details
-- [Phoenix Deployment Guide](https://hexdocs.pm/phoenix/deployment.html) - Creating releases for production
+- [Setup Guide](docs/SETUP.md) — `gateway.yaml` reference, timeouts, rate limits, health checks, and monitoring
+- [Environment Variables](docs/ENVIRONMENT_VARIABLES.md) — full list of env vars and defaults
+- [Docker Deployment](docs/DOCKER.md) — building, running, and updating with Docker Compose
+- [Let's Encrypt Setup](docs/LETSENCRYPT_SETUP.md) — Certbot HTTP-01, Cloudflare DNS-01 wildcards, and renewal
+- [Clustering Guide](docs/CLUSTERING.md) — distributed Erlang, DDNS failover, load distribution, and service health failover
+- [Load Distribution Summary](docs/LOAD_BALANCER.md) — quick overview of active-active routing
+- [WebSocket Proxy Architecture](docs/WebSocket_Proxy_Architecture.md) — how WebSocket proxying works
+- [Structured Logging](docs/structured-logging.md) — shipping JSON logs with Grafana Alloy to VictoriaLogs
 
-## Monitoring
-
-- **Prometheus metrics**: Available at `/metrics`
-- **LiveDashboard**: Available at `/dev/dashboard` (development only)
-
-## Architecture
-
-```
-Internet → Elixir-Gateway → Internal Services
-    ↓
-[Rate Limit] → [Domain Router] → [Request Forwarder]
-    ↓                                ↓
-[Metrics Collection]            [Finch HTTP Client]
-```
-
-Built with Phoenix v1.7.21 and Elixir ~> 1.16
+Built with Elixir (`~> 1.16`), Phoenix `1.7`, Bandit, and Finch.

@@ -1,7 +1,9 @@
 # Inter-Node Forwarding: RPC vs Streaming HTTP — Design Findings
 
-> Status: exploratory notes, not yet implemented. Captured from a design
-> discussion to revisit later. The current code still uses RPC forwarding.
+> Status: **partially implemented**. Local request/response streaming
+> (`RequestForwarder.forward_request/2`) is already shipped on `main`.
+> Inter-node forwarding (`forward_to_remote_node/2`) still uses buffered RPC;
+> see `spikes/cluster-http-forwarding-plan.md` for the agreed replacement plan.
 
 ## Context
 
@@ -35,16 +37,12 @@ So the comparison below is **not** about moving fewer bytes. It is about:
 ### 1. It forces full-body buffering
 
 RPC ships a complete Erlang term, so the whole body must be materialized first.
-Current code (`read_remaining_body/2`) does exactly this:
-
-```elixir
-{:more, partial_body, conn} -> read_remaining_body(conn, acc_body <> partial_body)
-```
-
-`acc_body <> partial_body` accumulates the entire body (up to 20MB) into one binary,
-then `term_to_binary` makes a *second* ~20MB copy to serialize it. The secondary
-decodes back to 20MB, and `Finch.request` buffers the full response body too. Peak:
-~40MB per request on each node. With 100 concurrent 20MB uploads: ~4GB+ resident.
+While local forwarding (`forward_request/2`) already streams both directions,
+the remote RPC path (`forward_to_remote_node/2`) still calls `get_request_body/1`
+to accumulate the entire body (up to 20MB) into one binary, then `term_to_binary`
+makes a *second* ~20MB copy to serialize it. The secondary decodes back to 20MB,
+and `handle_rpc` calls `Finch.request` which buffers the full response body too.
+Peak: ~40MB per request on each node. With 100 concurrent 20MB uploads: ~4GB+ resident.
 
 ### 2. It congests the Erlang distribution channel
 
@@ -77,16 +75,18 @@ reintroduces **backpressure** as a problem:
 dedicated connection with backpressure" *is* an HTTP forward. RPC is the right tool
 for small control-plane messages, the wrong tool for moving the data plane.
 
-## Streaming HTTP forward (the proposed direction)
+## Streaming HTTP forward (local done, remote pending)
 
 `Finch.request` buffers, but Finch does **not** require the full body. Both directions
-can stream:
+can stream (and local forwarding in `RequestForwarder.forward_request/2` already does
+this using `Finch.stream_while/5`, `send_chunked/2` + `chunk/2`, and a process-dictionary
+`@body_conn_key` stash):
 
 - **Request body:** `Finch.build(method, url, headers, {:stream, enumerable})` — Finch
   pulls chunks from the enumerable and writes them to the socket (chunked
   transfer-encoding). `prepare_headers/1` already strips `content-length`, so this is
   consistent.
-- **Response body:** `Finch.stream/5` instead of `Finch.request/2` — yields
+- **Response body:** `Finch.stream_while/5` instead of `Finch.request/2` — yields
   `{:status, _}`, `{:headers, _}`, `{:data, chunk}` events; write each chunk to the
   client with `send_chunked/2` + `chunk/2`. `response.body` never materializes.
 
@@ -96,8 +96,8 @@ can stream:
 then the body streams in over many packets. `read_body(read_length: 1MB)` pulls only
 what has arrived; you forward it and discard it. TCP backpressure means the client
 *cannot* outrun your drain rate. The 20MB flows *through* the primary like water
-through a pipe — the pipe never contains all 20 liters. The current code holds 20MB
-**only because it chooses to accumulate** (`acc_body <> partial_body`).
+through a pipe — the pipe never contains all 20 liters. Only the RPC path still
+accumulates the full body because it has to serialize an Erlang term.
 
 ### Sketch (local forward, streaming both ways)
 

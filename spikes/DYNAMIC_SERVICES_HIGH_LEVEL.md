@@ -1,5 +1,7 @@
 # Dynamic Service Registration — High Level Spec
 
+> Status: **spec / not implemented**. Only the static `gateway.yaml` layer (`ConfigLoader`), Certbot SSL (`CertStore` + `CertbotRunner`), and multi-provider DDNS are shipped on `main`. Dynamic registration and custom domains are future work.
+
 ## Purpose
 
 Replace (or complement) the static host-to-target configuration with a system where
@@ -151,8 +153,8 @@ Internal Network
       │
       └──► [CustomDomainRegistry GenServer]  ← maps user domains to services + cert state
                  │
-                 ├──► [AcmeClient]           ← issues HTTP-01 certs per custom domain
-                 └──► [CertRenewalScheduler] ← daily scan, renews certs expiring in <30 days
+                 ├──► [CertbotRunner]        ← ✅ issues HTTP-01/DNS-01 certs via certbot
+                 └──► [CertRenewal (Quantum)] ← ✅ daily scan, renews certs expiring in <30 days
 
 Public Internet
       │

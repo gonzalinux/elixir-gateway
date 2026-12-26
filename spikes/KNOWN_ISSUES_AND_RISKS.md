@@ -35,28 +35,20 @@ directory. No Elixir-side key management is needed.
 ~~**Issue:** The spec proposed a `USR1` Unix signal to tell the gateway to reload~~
 ~~wildcard certs after acme.sh renews them.~~
 
-**Resolution:** No Unix signals are used.
-- **Certbot** (owned + custom domains): `CertbotRunner` calls `CertStore.reload()`
-  directly after `System.cmd` returns — no signal needed.
-- **acme.sh** (wildcard cert): uses `--reloadcmd "curl -s -X POST http://localhost:4001/reload-certs"`,
-  calling the gateway's internal API. Consistent with how all other operational
-  interfaces work.
+**Resolution:** No Unix signals and no `acme.sh`. `CertbotRunner` handles both HTTP-01
+and DNS-01 (Cloudflare plugin) certs and calls `CertStore.reload()` directly after
+`System.cmd` returns.
 
 ---
 
-## ~~Three Cert Management Systems~~ → Two Systems
+## ~~Three Cert Management Systems~~ ✅ RESOLVED (One System)
 
-~~**Issue:** The final architecture has three separate cert mechanisms:~~
-~~- SiteEncrypt — your own domains, HTTP-01, managed by the Phoenix app~~
-~~- acme.sh — wildcard certs, DNS-01, managed by an external cron job~~
-~~- AcmeClient — custom user domains, HTTP-01, managed by Elixir~~
+**Resolution:** One tool (`certbot` + `certbot-dns-cloudflare`), invoked by Elixir via
+`CertbotRunner`, writing to one directory tree (`/app/certbot/config/live/`):
+- HTTP-01 (webroot) for regular domains (and future custom domains)
+- DNS-01 (`--dns-cloudflare`) for wildcard certs (`dns_challenge: true` in `gateway.yaml`)
 
-**Current state:** Two systems remain, with a clear ownership boundary:
-- **certbot** — all HTTP-01 certs (owned domains + custom user domains). Invoked by
-  Elixir via `CertbotRunner`. One tool, one cert directory tree.
-- **acme.sh** — wildcard cert for `*.writeinone.com` only (DNS-01 via Cloudflare).
-  Required because HTTP-01 cannot issue wildcards. If a future Let's Encrypt client
-  supports DNS-01 natively in Elixir, acme.sh can be eliminated.
+`SiteEncrypt` and `acme.sh` are both out of the picture.
 
 ---
 
@@ -104,29 +96,19 @@ the size increase but adds orchestration complexity that is not justified at cur
 
 ---
 
-## Webroot Plug Must Precede DomainRouter
+## ~~Webroot Plug Must Precede BotBlocker, RateLimiter, and DomainRouter~~ ✅ RESOLVED
 
-**Issue:** ACME HTTP-01 challenges arrive as normal HTTP requests on port 80 for
-`/.well-known/acme-challenge/<token>`. If the webroot plug is inserted after
-`DomainRouter` in the pipeline, challenge requests are forwarded to backend services
-which cannot serve them — certbot fails with a generic validation error and no obvious
-log message explains why.
-
-**Fix:** The webroot plug must be the first plug in the pipeline that can return a
-response, before `BotBlocker`, `RateLimiter`, and `DomainRouter`. Document this as a
-hard constraint in the implementation checklist.
+**Resolution:** `AcmeChallengePlug` is mounted in `router.ex` under `scope "/.well-known"`
+with no pipeline, before the catch-all `:gateway` scope — so it bypasses `BotBlocker`,
+`RateLimiter`, `WebSocketUpgradePlug`, and `DomainRouter`.
 
 ---
 
-## CertStore Must Start Before Endpoint
+## ~~CertStore Must Start Before Endpoint~~ ✅ RESOLVED
 
-**Issue:** If the Phoenix Endpoint starts listening on port 443 before `CertStore`
-has loaded certs and registered the SNI callback, there is a startup window where TLS
-handshakes fail or return the wrong cert.
-
-**Fix:** `CertStore` is position 2 in the supervision tree, immediately after
-`ConfigLoader` and before all other children including `Endpoint`. This is documented
-in the supervision order in `DYNAMIC_SERVICES_LOW_LEVEL.md`.
+**Resolution:** `CertStore` starts before `Endpoint` in `ElixirGateway.Application`,
+and `CertStore.populate/0` upserts new entries before deleting stale ones so live TLS
+handshakes never see an empty ETS table.
 
 ---
 
@@ -144,46 +126,11 @@ than transferring all files blindly.
 
 ---
 
-## Certbot Concurrency — Serial Queue Required
+## ~~Certbot Concurrency & Non-Blocking `System.cmd`~~ ✅ RESOLVED
 
-**Issue:** Certbot uses a lock file (`/var/lib/letsencrypt/.certbot.lock`). If two custom
-domains are registered simultaneously and both trigger `CertbotRunner`, the second
-invocation fails immediately with a lock error, leaving that domain stuck in
-`cert_state: "pending"` until the next retry.
-
-**Fix:** `CertbotRunner` must serialize all certbot invocations through a single queue.
-A GenServer that processes one issuance at a time is sufficient. Callers cast a request
-and receive a callback (or poll `CustomDomainRegistry`) for the result. The queue also
-naturally handles the retry scheduler — pending domains are re-queued without risk of
-concurrent runs.
-
----
-
-## `System.cmd` Must Not Block a GenServer
-
-**Issue:** `System.cmd("certbot", ...)` blocks for 30–60 seconds. If this is called
-inside a GenServer's `handle_cast` or `handle_call`, that GenServer is frozen for the
-entire duration — all other messages queue up and timeouts can cascade.
-
-**Fix:** `CertbotRunner` must spawn a `Task` (or use `Task.Supervisor`) for each certbot
-invocation. The GenServer dispatches the work and remains responsive. The Task sends a
-message back on completion to update `CustomDomainRegistry` cert state and call
-`CertStore.reload()`.
-
----
-
-## Webroot Plug Must Be Before RateLimiter and BotBlocker
-
-**Issue:** The spike states the webroot plug must be before `DomainRouter`, but
-Let's Encrypt validation requests look like ordinary HTTP traffic. `BotBlocker` could
-classify them as bots; `RateLimiter` could throttle them. Either would cause silent
-ACME validation failures — certbot reports a generic HTTP error with no indication
-that the gateway itself rejected the challenge.
-
-**Fix:** The webroot plug must be the first plug in the pipeline capable of returning
-a response — before `BotBlocker`, `RateLimiter`, `WebSocketUpgradePlug`, and
-`DomainRouter`. It matches only `/.well-known/acme-challenge/*` and passes everything
-else through, so there is no security or performance impact.
+**Resolution:** `CertbotRunner` serializes all certbot invocations in a `:queue` and
+runs each one inside `Task.Supervisor.async_nolink` (`CertbotRunner.TaskSupervisor`),
+so the GenServer never blocks and concurrent certbot lock errors cannot happen.
 
 ---
 
@@ -199,26 +146,17 @@ routing purposes and nothing currently uses them over HTTPS. But it should be
 explicitly acknowledged so it is not mistaken for a bug when encountered.
 
 **Accepted limitation:** Wildcard HTTPS is only available for Cloudflare-managed domains
-(DNS-01 via acme.sh). Namecheap domains get a cert for the root domain only. Subdomain
-HTTPS on Namecheap domains requires either moving to Cloudflare or registering each
-subdomain as a custom domain.
+(DNS-01 via `certbot-dns-cloudflare`). Namecheap domains get a cert for the root domain
+only. Subdomain HTTPS on Namecheap domains requires either moving to Cloudflare or
+registering each subdomain explicitly.
 
 ---
 
-## Quantum vs Simple Timer for Renewal Job
+## ~~Quantum vs Simple Timer for Renewal Job~~ ✅ RESOLVED
 
-**Issue:** The plan references Quantum for the daily certbot renewal job, but Quantum
-is not yet a dependency. For a single recurring job, Quantum adds a dependency that
-is not justified — `:timer.send_interval` inside a GenServer or a `Process.send_after`
-loop achieves the same result with zero new dependencies.
-
-**Quantum is worth adding if:** multiple scheduled jobs exist with different cadences,
-cron expression configuration is needed, or job execution needs to survive node
-restarts with persistent scheduling. None of these apply to the renewal job today.
-
-**Fix:** Implement the renewal job as a plain GenServer with `Process.send_after`.
-Revisit Quantum if the number of scheduled jobs grows or cron-style configuration is
-needed.
+**Resolution:** Quantum was already a dependency (used by `IPChangeDetector`), so
+`ElixirGateway.Cluster.Jobs.CertRenewal` was added as a daily Quantum job (`0 2 * * *`)
+alongside it, plus an initial check on `CertbotRunner` startup.
 
 ---
 

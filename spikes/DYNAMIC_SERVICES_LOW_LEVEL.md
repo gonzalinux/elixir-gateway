@@ -1,5 +1,7 @@
 # Dynamic Service Registration — Low Level Spec
 
+> Status: **spec / not implemented** (foundational pieces marked ✅ are already shipped on `main`).
+
 ## Data Structures
 
 ### ServiceEntry
@@ -398,7 +400,7 @@ lib/elixir_gateway/
       cert_renewal.ex          ← ✅ daily Quantum job, checks expiry before queuing certbot
     ddns/
       namecheap.ex             ← ✅ existing
-      cloudflare.ex            ← Cloudflare DNS A record updater (needed for writeinone.com)
+      cloudflare.ex            ← ✅ Cloudflare DNS A record updater
 
 /app/certbot/config/live/      ← certbot manages ALL certs (HTTP-01 + DNS-01 via Cloudflare plugin)
   seveneat.com/

@@ -1,528 +1,201 @@
 # Clustering Guide
 
-ElixirGateway supports distributed clustering for high availability. Multiple gateway instances can work together with automatic failover.
+ElixirGateway can run as a multi-node cluster using distributed Erlang. All clustering features are opt-in and disabled by default (`CLUSTER_ENABLED=false`).
 
-**Opt-in feature - disabled by default.**
+## Two Clustering Modes
 
-## Two Clustering Approaches
+- **Native Erlang clustering (`CLUSTER_ENABLED=true`) — recommended**: Uses Erlang distribution over TLS 1.2 with Pre-Shared Key (PSK-DHE) authentication and a single TCP port (`StaticEpmd`, default `9100`). Works across NAT/home+cloud networks and unlocks cert sync, DDNS failover, load distribution, and service health failover.
+- **DNS clustering (`DNS_CLUSTER_QUERY`) — Kubernetes/Swarm only**: Plain `dns_cluster` discovery for nodes on the same private network. No encryption, no cert sync, no DDNS failover.
 
-ElixirGateway supports two different clustering systems:
+Don't enable both at the same time. The rest of this guide covers native Erlang clustering.
 
-### Native Erlang Clustering (CLUSTER_ENABLED) - Recommended for Most Use Cases
+## Basic Setup (Asymmetric Home + Cloud)
 
-**Use when:** Cloud + home deployments, different networks, shared domains
-**Technology:** Erlang distribution with TLS 1.2 PSK authentication
-**Benefits:** Works across NAT/firewalls, automatic certificate sync, DNS failover, simpler architecture
-
-```bash
-CLUSTER_ENABLED=true
-CLUSTER_SECRET=<64-char-hex>
-NODE_NAME=gateway-a
-CLUSTER_PEERS=gateway-b@gateway-b.example.com:9100
-```
-
-**Security:** Uses Pre-Shared Key (PSK) with Diffie-Hellman for forward secrecy (PSK-DHE cipher suites).
-
-### DNS Clustering (DNS_CLUSTER_QUERY) - For Kubernetes/Swarm Only
-
-**Use when:** All nodes in same network (Kubernetes, Docker Swarm)
-**Technology:** Erlang distribution with DNS discovery
-**Limitations:** No encryption, doesn't work across NAT, no certificate sync
-
-```bash
-DNS_CLUSTER_QUERY=elixirgateway.default.svc.cluster.local
-```
-
-**Important:** Don't use both at the same time. For cloud + home with shared domains, use native Erlang clustering.
-
-## Architecture
+The most common setup is a **home server (primary, dynamic IP)** paired with one or more **cloud servers (secondary, static IP)**:
 
 ```
-   Gateway A ◄──────────────────► Gateway B
-   (Primary)   Encrypted P2P      (Secondary)
-       │                               │
-       ▼                               ▼
-   Backend A                       Backend B
+DNS ──► Home (Primary, dynamic IP) ◄── TLS 1.2 PSK (port 9100) ──► Cloud (Secondary, static IP)
+              │                                                           │
+              ▼                                                           ▼
+        Home Backends                                               Cloud Backends
 ```
 
-When a node fails, the surviving node automatically updates DNS to take over traffic.
+Because the home server's IP can change, **the home node initiates connections** to the cloud nodes' static IPs. Once connected, Erlang distribution is bidirectional — the cloud never needs to know the home IP, and if the home IP changes, the home node reconnects automatically every 5 seconds.
 
-## Basic Setup
-
-### 1. Generate Shared Secret
+### 1. Generate a shared secret
 
 ```bash
 mix elixir_gateway.gen.cluster_secret
-# or
-openssl rand -hex 32
+# or: openssl rand -hex 32
 ```
 
-### 2. Configure Each Node
+Use the exact same 64-character hex string on every node (`CLUSTER_SECRET`).
 
-```elixir
-# config/runtime.exs
-config :elixirgateway, :cluster,
-  enabled: true,
-  secret: System.get_env("CLUSTER_SECRET"),
-  node_name: System.get_env("NODE_NAME"),      # "gateway-a" or "gateway-b"
-  node_ip: System.get_env("NODE_IP"),          # Optional, auto-detected if not set
-  listen_port: 9100,
-  peers: ["other-node.example.com:9100"]
-```
+### 2. Configure the primary node (home)
 
-**Note:** Node names use the format `name@ip`. The IP is auto-detected from network interfaces, but you can override it with `node_ip` config.
-
-### 3. Enable DNS Failover (Optional)
-
-Requires Namecheap DDNS enabled in your domain dashboard.
-
-```bash
-# .env file
-CLUSTER_ENABLED=true
-CLUSTER_SECRET=<your-secret>
-NODE_NAME=gateway-a
-CLUSTER_PEERS=other-node.example.com:9100
-DNS_FAILOVER_ENABLED=true
-DDNS_DOMAINS=@:example.com:your-ddns-password
-```
-
-This is automatically parsed by `config/runtime.exs` into the cluster configuration.
-
-## Configuration Options
-
-### Core Settings
-
-- `enabled` - Enable clustering (default: `false`)
-- `secret` - Shared secret for node authentication
-- `node_name` - Unique name for this node
-- `node_ip` - IP address for this node (optional, auto-detected if not provided)
-- `listen_port` - Port for node communication (default: `9100`)
-- `peers` - List of peer addresses `["host:port"]`
-
-### DNS Failover
-
-- `enabled` - Enable automatic DNS updates (default: `false`)
-- `provider` - `:namecheap_ddns` (only supported provider)
-- `public_ip_method` - `:auto` or `{:static, "ip"}`
-- `domains` - List of domains to update on failover
-
-### Public IP Methods
-
-- `:auto` - Auto-detect using ipify.org
-- `{:static, "203.0.113.10"}` - Use specific IP address
-
-## Docker Example
-
-```yaml
-services:
-  gateway:
-    image: elixir-gateway:latest
-    environment:
-      CLUSTER_ENABLED: "true"
-      CLUSTER_SECRET: "your-secret"
-      NODE_NAME: "gateway-a"
-      CLUSTER_PEERS: "gateway-b@gateway-b.example.com:9100"
-      DNS_FAILOVER_ENABLED: "true"
-      DDNS_DOMAINS: "@:example.com:your-ddns-password"
-    ports:
-      - "80:4000"
-      - "443:4001"
-      - "9100:9100"
-```
-
-## How It Works
-
-- **Node Naming**: Nodes use `name@ip` format (e.g., `gateway-a@192.168.1.10`)
-- **IP Detection**: Local IP auto-detected or configurable via `node_ip`
-- **TLS Encryption**: TLS 1.2 with PSK-DHE cipher suites (forward secrecy)
-- **Authentication**: Pre-Shared Key (PSK) from `CLUSTER_SECRET` environment variable
-- **Health Monitoring**: Nodes monitor each other via `:net_kernel.monitor_nodes/1`
-- **Sticky Sessions**: Connections stay on the same node
-- **Automatic Failover**: ~5-10 seconds when peer fails
-- **Auto Recovery**: Failed nodes rejoin automatically
-- **Automatic Reconnection**: Disconnected peers reconnect every 5 seconds
-- **Zero Overhead**: No performance impact when disabled
-
-## Asymmetric Setup (Cloud + Home Server)
-
-For deployments with one static IP (cloud) and one dynamic IP (home):
-
-### Recommended: Home Server as Primary
-
-**Home Server (Primary)** - Dynamic IP, manages DNS, initiates connections:
 ```bash
 CLUSTER_ENABLED=true
 CLUSTER_SECRET=<64-char-hex>
 NODE_NAME=gateway-home
-CLUSTER_PEERS=gateway-cloud@cloud.example.com:9100
-DNS_FAILOVER_ENABLED=true
-DDNS_DOMAINS=@:example.com:your-ddns-password
-# PUBLIC_IP_STATIC not set - auto-detect changing IP
+CLUSTER_PORT=9100
+CLUSTER_PEERS=gateway-cloud@203.0.113.10:9100
+# NODE_IP left unset → auto-detected
 ```
 
-**Cloud Server (Secondary)** - Static IP, receives connections:
+### 3. Configure each secondary node (cloud)
+
 ```bash
 CLUSTER_ENABLED=true
-CLUSTER_SECRET=<same-secret>
+CLUSTER_SECRET=<same-64-char-hex>
 NODE_NAME=gateway-cloud
-CLUSTER_PEERS=  # Empty - just accepts connections
-DNS_FAILOVER_ENABLED=false
-# NODE_IP can be set to specify exact private IP if needed
+CLUSTER_PORT=9100
+NODE_IP=203.0.113.10
+CLUSTER_PEERS=
+IS_PRIMARY=false
 ```
 
-**Role Detection:**
-- Explicit: Use `IS_PRIMARY=true` (home) or `IS_PRIMARY=false` (cloud)
-- Auto-detect: DNS failover enabled → Primary role (home manages DNS when cloud fails)
+Peer addresses in `CLUSTER_PEERS` must follow `node_name@host:port` (comma-separated for multiple peers). Make sure `CLUSTER_PORT` (`9100`) is open on the firewall between nodes.
 
-**Why this works:**
-- Home knows cloud's stable address and initiates connection
-- Erlang distribution creates bidirectional connection (both see each other)
-- When home IP changes, connection breaks → home reconnects automatically
-- Cloud doesn't need to know home's changing IP (it changes constantly)
-- Home manages DNS updates (primary role)
-- Cloud just handles traffic (secondary role)
-- TLS encryption protects all cluster communication
+## Primary vs Secondary Role
 
-## Monitoring
+All cluster subsystems (cert renewal, cert sync, DNS failover, IP change detection) use `ElixirGateway.Cluster.Role.primary?/0`:
 
-```elixir
-# Check cluster health
-ElixirGateway.Cluster.Manager.cluster_healthy?()
+1. `IS_PRIMARY=true` → primary
+2. `IS_PRIMARY=false` → secondary
+3. `CLUSTER_PEERS` non-empty → primary
+4. DNS failover enabled with domains configured → primary
+5. Default → primary (single-node mode)
 
-# Check DNS failover status
-ElixirGateway.Cluster.DNSFailover.status()
+Set `IS_PRIMARY=false` explicitly on secondary nodes so there is no ambiguity.
 
-# Manual failover trigger
-ElixirGateway.Cluster.DNSFailover.trigger_failover()
+## Automatic SSL Certificate Sync
+
+Only the **primary** node runs Certbot (see [LETSENCRYPT_SETUP.md](LETSENCRYPT_SETUP.md)). When a cert is issued or renewed, `CertificateManager` pushes the files to all connected peers over encrypted Erlang RPC and triggers `CertStore.reload/0`. When a new secondary connects, the primary automatically syncs all existing HTTP-01 and DNS-01 certs to it.
+
+## DNS Failover (DDNS)
+
+When `DNS_FAILOVER_ENABLED=true`:
+- On startup, the primary claims DNS by pointing configured domains to its own public IP.
+- Every 5 seconds it checks peer health; if all peers go down and stay down past `DNS_FAILOVER_TIMEOUT` (default `5`s), failover triggers. If peers come back in time, it's cancelled.
+- A Quantum job (`IPChangeDetector`) runs every 5 minutes to update DDNS if the node's dynamic public IP changes.
+
+Supported providers: **Namecheap** and **Cloudflare** (you can mix both in the same cluster).
+
+**Recommended — configure `ddns:` per service in `gateway.yaml`:**
+```yaml
+services:
+  site_a:
+    target: http://localhost:4000
+    domains: [site-a.com]
+    ddns:
+      provider: namecheap
+      record: "@"
+      domain: site-a.com
+      token: "${SITE_A_DDNS_TOKEN}"
+
+  site_b:
+    target: http://localhost:4001
+    domains: [site-b.com]
+    ddns:
+      provider: cloudflare
+      record: "@"
+      domain: site-b.com
 ```
 
-## Namecheap DDNS Setup
+For Cloudflare DDNS, set `CLOUDFLARE_API_SECRET` (API token with `Zone / DNS / Edit` permission — zone IDs are auto-discovered).
 
-1. Domain List → Manage → Advanced DNS
-2. Enable "Dynamic DNS"
-3. Copy DDNS password
-4. Add to `DDNS_DOMAINS` environment variable (format: `host:domain:password`)
-
-## Troubleshooting
-
-- **Nodes not connecting**: Check port 9100 is open and secrets match
-- **Wrong IP detected**: Set `node_ip` explicitly in config to override auto-detection
-- **DNS not updating**: Verify DDNS password and Dynamic DNS is enabled
-- **Performance impact**: Only ~1ms per request when enabled
-
-### Checking Node Identity
-
-To verify the node name being used:
-```elixir
-# In IEx or logs, look for:
-# "Started distributed node: gateway-a@192.168.1.10 (TLS 1.2 PSK-DHE Enabled)"
-```
-
-## Technical Details
-
-### TLS Configuration
-
-The cluster uses native Erlang distribution with TLS configured via `priv/ssl_dist.conf`:
-
-- **Protocol**: TLS 1.2 (Erlang doesn't support external PSK for TLS 1.3)
-- **Cipher Suites**: DHE-PSK with AES-GCM (forward secrecy + authenticated encryption)
-- **Authentication**: Pre-Shared Key retrieved from `CLUSTER_SECRET` environment variable
-- **Timeouts**: 5-second send timeout for fast failure detection
-
-### Security Considerations
-
-- **Secret Length**: Minimum 32 bytes (64 hex characters) required
-- **Secret Storage**: Should be stored securely and never committed to version control
-- **Forward Secrecy**: DHE-PSK ciphersuites provide forward secrecy
-- **No Certificates**: PSK authentication eliminates certificate management overhead
+Alternatively, you can pass domains via `DDNS_DOMAINS` (format `host:domain:token`, using literal `cloudflare` as the token for Cloudflare domains). See [ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md#dns-failover-ddns).
 
 ## Active-Active Load Distribution
 
-**Feature Status:** Optional, requires explicit configuration
-
-ElixirGateway supports active-active load distribution where the primary (home) server receives all DNS traffic and intelligently distributes load across all connected nodes based on configured weights.
-
-### Architecture
-
-```
-DNS → Home Server (Primary - 100% traffic)
-        ├─→ Home Backend (70% - weighted)
-        ├─→ Cloud1 Backend (30% - RPC forward)
-        └─→ Cloud2 Backend (15% - RPC forward)
-```
-
-**Key Features:**
-- Weight-based proportional distribution
-- Session affinity preservation across requests
-- Traffic threshold (routes locally when below 20 req/min)
-- Automatic fallback if remote node fails
-- Dynamic weight recalculation on node connect/disconnect
-- Zero overhead when disabled
-
-### How It Works
-
-1. **DNS Resolution**: All traffic points to primary (home) server
-2. **Request Routing**:
-   - **Below threshold** (<20 req/min): All traffic stays local (no RPC overhead)
-   - **Above threshold**: New sessions distributed proportionally via RPC
-   - **Existing sessions**: Always routed to original node (affinity preserved)
-3. **RPC Forwarding**: Primary forwards requests to secondary nodes via Erlang RPC
-4. **Failure Handling**: If secondary down, automatically falls back to local processing
-
-### Weight-Based Distribution
-
-Each node is assigned a **capacity weight** (points). Traffic is distributed proportionally:
-
-**Example 1: Home Only**
-- Primary (home): 70 points
-- **Distribution**: Home = 100%
-
-**Example 2: Home + 1 Cloud**
-- Primary (home): 70 points
-- Secondary (cloud1): 30 points
-- Total: 100 points
-- **Distribution**: Home = 70%, Cloud1 = 30%
-
-**Example 3: Home + 2 Clouds**
-- Primary (home): 70 points
-- Secondary (cloud1): 30 points
-- Secondary (cloud2): 15 points
-- Total: 115 points
-- **Distribution**: Home = 60.9%, Cloud1 = 26.1%, Cloud2 = 13.0%
-
-### Configuration
-
-#### Primary Server (Home) - Receives DNS Traffic
+When `LOAD_DISTRIBUTION_ENABLED=true`, the primary receives all DNS traffic and distributes requests across connected nodes proportionally to their declared `NODE_WEIGHT`.
 
 ```bash
-# Enable load distribution
-LOAD_DISTRIBUTION_ENABLED=true
-
-# This node's capacity weight (higher = more traffic)
-NODE_WEIGHT=70
-
-# Minimum requests per minute before distribution kicks in (default: 20)
-MIN_REQ_THRESHOLD=20
-
-# Cluster configuration (required)
-CLUSTER_ENABLED=true
-CLUSTER_SECRET=<64-char-hex>
-NODE_NAME=gateway-home
-CLUSTER_PEERS=cloud.example.com:9100
-```
-
-#### Secondary Servers (Cloud) - Share Load
-
-```bash
-# Enable load distribution (nodes auto-share weights via RPC)
-LOAD_DISTRIBUTION_ENABLED=true
-
-# This node's capacity weight (adjust based on server capacity)
-NODE_WEIGHT=30
-
-# Same threshold as primary
-MIN_REQ_THRESHOLD=20
-
-# Cluster configuration (required)
-CLUSTER_ENABLED=true
-CLUSTER_SECRET=<same-secret>
-NODE_NAME=gateway-cloud1
-CLUSTER_PEERS=  # Empty - accepts connections
-IS_PRIMARY=false
-```
-
-**How It Works:**
-- Each node declares its own `NODE_WEIGHT` based on its capacity
-- When nodes connect, they automatically share weights via RPC
-- The primary (DNS target) calculates traffic distribution dynamically
-- No centralized weight configuration needed
-
-### Complete Example
-
-**Home Server (Primary):**
-```bash
-# Cluster setup
-CLUSTER_ENABLED=true
-CLUSTER_SECRET=abc123...
-NODE_NAME=gateway-home
-CLUSTER_PEERS=cloud1.example.com:9100,cloud2.example.com:9100
-DNS_FAILOVER_ENABLED=true
-DDNS_DOMAINS=@:example.com:password
-
-# Load distribution
+# Primary (e.g. beefy home server)
 LOAD_DISTRIBUTION_ENABLED=true
 NODE_WEIGHT=70
 MIN_REQ_THRESHOLD=20
-```
 
-**Cloud Server 1:**
-```bash
-CLUSTER_ENABLED=true
-CLUSTER_SECRET=abc123...
-NODE_NAME=gateway-cloud1
-CLUSTER_PEERS=  # Empty
-IS_PRIMARY=false
-
-# Load distribution with medium capacity
+# Secondary (e.g. smaller cloud VPS)
 LOAD_DISTRIBUTION_ENABLED=true
 NODE_WEIGHT=30
 MIN_REQ_THRESHOLD=20
 ```
 
-**Cloud Server 2:**
-```bash
-CLUSTER_ENABLED=true
-CLUSTER_SECRET=abc123...
-NODE_NAME=gateway-cloud2
-CLUSTER_PEERS=  # Empty
-IS_PRIMARY=false
+### How routing works
 
-# Load distribution with lower capacity
-LOAD_DISTRIBUTION_ENABLED=true
-NODE_WEIGHT=15
-MIN_REQ_THRESHOLD=20
+1. **Dynamic weights**: Each node declares its own `NODE_WEIGHT` and shares it over RPC on connect. Adding or removing a node recalculates weights automatically — no central list to maintain.
+   - Example: Home (`70`) + Cloud1 (`30`) + Cloud2 (`15`) → `60.9%` / `26.1%` / `13.0%`.
+2. **Traffic threshold**: Below `MIN_REQ_THRESHOLD` req/min (default `20`), everything stays local to avoid RPC overhead when traffic is low.
+3. **Sticky sessions**: `ConnectionRegistry` keeps an ETS table of sessions (identified by IP + cookie / `X-Session-ID` / WS key, 30-minute inactivity TTL) so returning clients hit the same backend node.
+4. **RPC forwarding**: Requests routed to a remote node are sent via Erlang RPC (`RequestForwarder`), and the remote node resolves the local backend URL from its own `gateway.yaml` (so each node can point to its own local ports/IPs).
+5. **Failure handling**:
+   - If a peer is already disconnected or its backend is unhealthy, health failover routes the request away *before* forwarding.
+   - If a peer dies *mid-request*, the gateway returns `502` and **never retries locally** — the request might have already reached the remote backend, so re-running it could cause duplicate side effects.
+
+## Service Health and Failover
+
+`ElixirGateway.Cluster.ServiceHealth` monitors backend services and shares down states across the cluster.
+
+### Enabling health checks
+
+Health checks are **opt-in per service** via `health_path` in `gateway.yaml`. Services without `health_path` are never checked and never fail over.
+
+```yaml
+services:
+  mysite:
+    target: http://localhost:4000
+    health_path: /health
+    domains:
+      - mysite.com
+      - "*.mysite.com"
 ```
 
-### Monitoring & Metrics
+### How it works
 
-Load distribution exposes several Prometheus metrics:
+- Pings `GET <target><health_path>` every **1.5s** with a **500ms** timeout, using a dedicated Finch pool (`ElixirGateway.HealthFinch`) so checks never queue behind user traffic.
+- Checks run asynchronously in parallel (`ServiceHealth.TaskSupervisor`), at most one in flight per service.
+- Sends a `Host` header derived from the service's shortest domain (`*.mysite.com` → `health.mysite.com`; omitted for `default`).
+- **Only HTTP `200` is healthy** — anything else (`204`, `404`, `3xx`, `5xx`, timeout) counts as a failure.
+- **Hysteresis**: marked down (`:ko`) after **4** consecutive failures; marked back up (`:ok`) after **3** consecutive successes.
+- **Request-path signal**: any forwarding error in `RequestForwarder` casts `ServiceHealth.notify_unhealthy/1`, counting as one failure (never blocks the request).
+- **Peer sharing**: down states are stored in ETS (`:elixirgateway_service_health`, only down rows are kept) and broadcast to peers via `GenServer.abcast`.
 
-#### Request Distribution
-```prometheus
-# Requests routed to each node
-elixirgateway_load_distribution_request_total{target_node="gateway-home@..."}
+### Failover rules
 
-# RPC forwarding latency
-elixirgateway_rpc_forward_duration_milliseconds{destination_node="gateway-cloud1@...",status="ok"}
-```
+Applied in `LoadDistributionRouter` (requires `LOAD_DISTRIBUTION_ENABLED=true`):
+- Target node's copy is healthy → keep target.
+- Local is down → route to the first connected peer that is healthy **and** configures that service key.
+- Pinned peer is down or disconnected → route to local if healthy, else another healthy peer.
+- Down everywhere → keep `:local`.
+- Sessions are **not** re-pinned on failover, so traffic naturally returns once the original node recovers.
 
-#### Node Weights
-```prometheus
-# Weight per node
-elixirgateway_load_distribution_node_weight{node_name="gateway-home@..."}
+### Known limits
 
-# Total active weight
-elixirgateway_load_distribution_total_weight
+- All nodes must use the same domain/routing keys in `gateway.yaml` (`*.example.com` on one node won't match `api.example.com` on another).
+- WebSockets upgrade in `WebSocketUpgradePlug` before `LoadDistributionRouter`, so WebSockets do not fail over.
+- `notify_unhealthy` also fires on backend timeouts, so 4 slow/timed-out requests in a row can mark a service down temporarily.
 
-# Feature status
-elixirgateway_load_distribution_enabled  # 1=enabled, 0=disabled
+## Monitoring & Admin
 
-# Traffic threshold status
-elixirgateway_load_distribution_below_threshold  # 1=below, 0=above
-```
+- **Admin UI**: `GET /admin/cluster` (protected by `METRICS_AUTH_TOKEN` or private-IP auth). Shows peer status and lets you trigger manual DNS failover (`POST /admin/cluster/failover`).
+- **IEx helpers**:
+  ```elixir
+  ElixirGateway.Cluster.Manager.cluster_healthy?()
+  ElixirGateway.Cluster.Manager.peer_health()
+  ElixirGateway.Cluster.DNSFailover.status()
+  ElixirGateway.Cluster.ServiceHealth.statuses()
+  ```
+- **Key Prometheus metrics** (`/metrics`):
+  - `elixirgateway_cluster_peers_connected`, `elixirgateway_cluster_healthy`, `elixirgateway_cluster_peer_health{peer}`
+  - `elixirgateway_dns_failover_state`, `elixirgateway_dns_failover_pending`
+  - `elixirgateway_session_registry_active_sessions`
+  - `elixirgateway_load_distribution_request_total{target_node}`, `elixirgateway_load_distribution_node_weight{node_name}`, `elixirgateway_load_distribution_total_weight`, `elixirgateway_rpc_forward_duration_milliseconds`
+  - `elixirgateway_service_health_healthy{service, node_name}`, `elixirgateway_service_health_transition_total{service, to}`, `elixirgateway_service_health_failover_total{service_key, to}`
 
-### Verification
+## Troubleshooting
 
-After configuration, verify load distribution:
-
-```bash
-# 1. Check metrics endpoint
-curl -H "Authorization: Bearer $METRICS_TOKEN" https://yourdomain.com/metrics | grep load_distribution
-
-# Expected output with 2 secondaries (70+30+15=115):
-# elixirgateway_load_distribution_total_weight 115
-# elixirgateway_load_distribution_node_weight{node_name="gateway-home@..."} 70
-# elixirgateway_load_distribution_node_weight{node_name="gateway-cloud1@..."} 30
-# elixirgateway_load_distribution_node_weight{node_name="gateway-cloud2@..."} 15
-# elixirgateway_load_distribution_enabled 1
-
-# 2. Generate load and check distribution
-ab -n 1000 -c 10 https://yourdomain.com/api/health
-
-# 3. Verify request counts (should match weight proportions)
-curl -H "Authorization: Bearer $METRICS_TOKEN" https://yourdomain.com/metrics | grep load_distribution_request_total
-```
-
-### Performance Impact
-
-**Latency:**
-- Local requests: 0ms overhead (no change)
-- Forwarded requests: +10-50ms (RPC + remote processing)
-- Only affects traffic routed to secondary nodes
-- Below threshold: Zero overhead (all local)
-
-**Throughput:**
-- Scales proportionally to total configured weights
-- Example: 70 + 30 + 15 = 115 points = ~64% capacity increase
-- Add more secondaries to further increase capacity
-
-### Failure Scenarios
-
-#### Secondary Node Fails
-- RPC returns `:nodedown`
-- Automatic fallback to local processing
-- LoadDistributor excludes failed node from weight calculation
-- Example: Home=70, Cloud1=30, Cloud2=15 → Cloud1 fails → Home=82.4%, Cloud2=17.6%
-- No user impact (graceful degradation)
-
-#### Primary Node Fails
-- DNS failover switches to cloud IP
-- Cloud processes 100% of traffic locally (no forwarding)
-- Existing sessions lost (users reconnect)
-
-#### Session Affinity Conflict
-- Session registered on cloud, cloud is down
-- Same as secondary failure - fallback to local
-- May cause temporary backend inconsistency (backend should handle eventual consistency)
-
-### Traffic Threshold Behavior
-
-When traffic is **below** the minimum threshold (default: 20 requests/minute):
-- All traffic stays on primary (home) server
-- Secondary nodes sit idle but ready
-- Prevents RPC overhead for low traffic periods
-- Automatically switches to distributed mode when traffic increases
-
-When traffic **exceeds** the threshold:
-- New sessions distributed via weighted random selection
-- Existing sessions maintain affinity to original node
-- Proportional distribution based on configured weights
-
-### Dynamic Node Management
-
-**Adding a New Secondary:**
-1. Configure new node with clustering enabled and set `NODE_WEIGHT`
-2. Start the new node (connects to cluster automatically)
-3. Node shares its weight via RPC when connecting
-4. LoadDistributor immediately includes it in traffic distribution
-5. No configuration changes needed on other nodes
-
-**Removing a Secondary:**
-1. Stop the secondary node
-2. LoadDistributor detects `:nodedown` event automatically
-3. Removes node from weight calculation immediately
-4. Traffic redistributes to remaining nodes
-5. No manual intervention required
-
-### Troubleshooting
-
-**Issue: All traffic goes to primary even when above threshold**
-- Check `LOAD_DISTRIBUTION_ENABLED=true` on primary
-- Verify secondary nodes are connected: Check cluster health metrics
-- Check logs for "Selected node via weighted distribution"
-
-**Issue: High RPC latency**
-- Check network latency between primary and secondary
-- Verify secondary nodes have sufficient resources
-- Monitor `elixirgateway_rpc_forward_duration_milliseconds` metric
-- Consider adjusting weights to reduce traffic to slow nodes
-
-**Issue: Sessions not maintaining affinity**
-- Verify `ConnectionRegistry` is running (check cluster metrics)
-- Check session identification (X-Session-ID header or cookies)
-- Monitor `elixirgateway_session_registry_active_sessions` metric
-
-**Issue: Secondary node showing in metrics but not receiving traffic**
-- Verify node is actually connected to cluster
-- Check `elixirgateway_load_distribution_node_weight` metric
-- Ensure traffic is above threshold (check `elixirgateway_load_distribution_below_threshold`)
-
-### Best Practices
-
-1. **Weight Assignment**: Assign weights proportional to actual hardware capacity
-2. **Threshold Configuration**: Adjust `MIN_REQ_THRESHOLD` based on your traffic patterns
-3. **Monitoring**: Set up alerts on RPC latency and node availability
-4. **Session Affinity**: Use consistent session identifiers (cookies or X-Session-ID)
-5. **Gradual Rollout**: Start with one secondary, verify behavior, then add more
-6. **Capacity Planning**: Monitor weight distribution and adjust as needed
-7. **Testing**: Test failover scenarios in staging before production
+- **Nodes won't connect**: Verify `CLUSTER_SECRET` matches on both sides, port `9100` (or your `CLUSTER_PORT`) is open, and `CLUSTER_PEERS` uses `node_name@host:port`.
+- **Wrong IP in node name**: Set `NODE_IP` explicitly (especially on cloud VMs behind NAT or with private WireGuard IPs).
+- **All traffic stays on primary**: Check `LOAD_DISTRIBUTION_ENABLED=true`, confirm peers are connected, and check `elixirgateway_load_distribution_below_threshold` (traffic might simply be below `MIN_REQ_THRESHOLD`).
+- **DNS not updating**: Verify `DNS_FAILOVER_ENABLED=true`, check `CLOUDFLARE_API_SECRET` or Namecheap DDNS password, and confirm `Role.primary?()` is `true` on the node you expect.

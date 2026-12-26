@@ -1,222 +1,107 @@
-# Let's Encrypt SSL Configuration
+# Let's Encrypt SSL Setup
 
-Elixir-Gateway now supports automatic SSL certificate management using Let's Encrypt via the `site_encrypt` library.
+ElixirGateway manages Let's Encrypt certificates directly with `certbot`. Certificates are loaded into an ETS table (`ElixirGateway.CertStore`) and served dynamically per domain via Bandit's SNI callback — no server restarts needed when certs are issued or renewed.
 
-## 🚀 Quick Setup
+## How It Works
 
-### 1. **Environment Variables** (Required)
+1. At startup, `ConfigLoader` reads `gateway.yaml` and splits SSL-enabled domains into:
+   - **HTTP-01 domains**: standard domains (`api.example.com`). Validated over HTTP via `/.well-known/acme-challenge/` (served by `AcmeChallengePlug`, which bypasses bot blocking and rate limiting).
+   - **DNS-01 wildcard domains**: entries marked with `dns_challenge: true` (`*.example.com`). Validated via Cloudflare DNS-01 using `certbot-dns-cloudflare`. One cert covers both `example.com` and `*.example.com`.
+2. `CertbotRunner` runs certbot commands sequentially in a queue (certbot uses a lock file, so only one can run at a time) inside a supervised task.
+3. On success, `CertStore` reloads its ETS table non-destructively (upserts new entries, removes stale ones, never leaves the table empty during live traffic).
+4. A daily Quantum job (`ElixirGateway.Cluster.Jobs.CertRenewal`, runs at `02:00` UTC and once at startup) checks each domain and queues renewal if the cert is missing or has fewer than **30 days** left.
 
-```bash
-# Required: Comma-separated list of domains
-export LETSENCRYPT_DOMAINS="api.yourdomain.com,service1.yourdomain.com,admin.yourdomain.com"
+## Prerequisites
 
-# Required: Email for Let's Encrypt registration
-export LETSENCRYPT_EMAIL="admin@yourdomain.com"
+- `LETSENCRYPT_EMAIL` set in your environment (required by certbot).
+- `certbot` installed (already included in the Docker image, along with `certbot-dns-cloudflare`). For bare-metal installs, you can run `make install-certbot`.
+- For **HTTP-01**: port `80` must reach the gateway's HTTP listener (e.g. port-forwarded to `HTTP_PORT`), and DNS A records must point to your server.
+- For **DNS-01 wildcards**: Cloudflare DNS credentials in `dns_providers/cloudflare.ini`.
 
-# Optional: Use staging environment for testing (default: false)
-export LETSENCRYPT_STAGING="true"
+## Configuring SSL in `gateway.yaml`
 
-# Optional: Organization name (default: "ElixirGateway API Gateway")
-export LETSENCRYPT_ORGANIZATION="Your Company Name"
+### Standard domain (HTTP-01)
+
+```yaml
+services:
+  myapi:
+    target: http://192.168.1.10:8080
+    domains:
+      - api.example.com
+    ssl: true
 ```
 
-### 2. **DNS Configuration**
+`ssl: true` issues the cert and redirects HTTP requests to HTTPS (`HttpsRedirectPlug`). If you want to serve both HTTP and HTTPS without redirecting:
 
-Point all your domains to your server's IP address:
-
-```bash
-# A records pointing to your server IP
-api.yourdomain.com      A    192.168.1.100
-service1.yourdomain.com A    192.168.1.100
-admin.yourdomain.com    A    192.168.1.100
+```yaml
+    ssl:
+      enabled: true
+      force_https: false
 ```
 
-### 3. **Start the Gateway**
+### Wildcard domain (DNS-01 via Cloudflare)
 
-```bash
-# Production (SiteEncrypt automatically enabled)
-MIX_ENV=prod mix phx.server
+Wildcards cannot be issued over HTTP-01, so mark the domain with `dns_challenge: true`:
 
-# Or with Docker
-make prod
+```yaml
+services:
+  myapp:
+    target: http://192.168.1.10:4000
+    domains:
+      - name: "*.example.com"
+        dns_challenge: true
+      - example.com
+    ssl: true
 ```
 
-**Note**: SiteEncrypt is enabled automatically in production. In development, self-signed certificates are used instead.
+Then set up your Cloudflare credentials on the host:
 
-## 🔧 How It Works
-
-1. **Initial Certificate Request**: On first startup, SiteEncrypt will request certificates for all domains
-2. **ACME HTTP-01 Challenge**: Let's Encrypt validates domain ownership via `/.well-known/acme-challenge/`
-3. **Automatic Installation**: Certificates are automatically installed and Phoenix starts HTTPS
-4. **Auto-Renewal**: Certificates are automatically renewed 30 days before expiry
-
-## 📁 File Structure
-
-```
-/etc/elixir_gateway/certs/          # Certificate storage (configurable)
-├── account_key.pem            # Let's Encrypt account key
-├── cert.pem                   # SSL certificate
-├── chain.pem                  # Certificate chain
-├── fullchain.pem              # Full certificate chain
-└── privkey.pem                # Private key
-```
-
-## 🧪 Testing with Let's Encrypt Staging
-
-For testing, use the staging environment to avoid rate limits:
-
-```bash
-export LETSENCRYPT_STAGING="true"
-export LETSENCRYPT_DOMAINS="test.yourdomain.com"
-export LETSENCRYPT_EMAIL="test@yourdomain.com"
-
-MIX_ENV=prod mix phx.server
-```
-
-**Note**: Staging certificates are not trusted by browsers (you'll see security warnings).
-
-## 🔒 Security Considerations
-
-### Certificate Storage Permissions
-```bash
-# Ensure proper permissions
-sudo mkdir -p /etc/elixir_gateway/certs
-sudo chown -R elixir_gateway:elixirgateway /etc/elixir_gateway/certs
-sudo chmod 700 /etc/elixir_gateway/certs
-```
-
-### Firewall Configuration
-```bash
-# Allow HTTP (port 80) for ACME challenges
-sudo ufw allow 80/tcp
-
-# Allow HTTPS (port 443) for gateway traffic
-sudo ufw allow 443/tcp
-```
-
-## 📊 Monitoring
-
-### Certificate Status
-Check certificate status in the logs:
-```bash
-# Look for SiteEncrypt messages
-journalctl -u elixir_gateway -f | grep -i "certificate"
-```
-
-### Automatic Notifications
-The gateway logs certificate events:
-- Certificate obtained: `New SSL certificate obtained for domains: [...]`
-- Certificate renewed: `SSL certificate renewed for domains: [...]`
-
-## 🚨 Troubleshooting
-
-### Common Issues
-
-1. **Domain Validation Failed**
+1. Copy the template:
+   ```bash
+   cp dns_providers/cloudflare.example.ini dns_providers/cloudflare.ini
    ```
-   Error: Domain validation failed for api.yourdomain.com
+2. Put a Cloudflare API token with **Zone / DNS / Edit** permission into `dns_providers/cloudflare.ini`:
+   ```ini
+   dns_cloudflare_api_token = YOUR_CLOUDFLARE_API_TOKEN_HERE
    ```
-   - Ensure DNS points to your server
-   - Check firewall allows port 80
-   - Verify domain is accessible via HTTP
+3. `cloudflare.ini` is gitignored. `docker-compose.yml` mounts `./dns_providers` read-only into `/app/certbot/dns_providers/` inside the container.
 
-2. **Rate Limit Exceeded**
-   ```
-   Error: Rate limit exceeded
-   ```
-   - Let's Encrypt limits: 50 certificates per domain per week
-   - Use staging environment for testing
-   - Wait for rate limit reset
+Note: If you previously had an HTTP-01 cert for `example.com` and switch it to `dns_challenge: true`, `CertRenewal` detects that `*.example.com` is missing from the cert's SANs and automatically re-issues it via DNS-01.
 
-3. **Certificate Storage Permission Denied**
-   ```
-   Error: Permission denied writing to /etc/elixir_gateway/certs
-   ```
-   - Check directory permissions
-   - Ensure elixir_gateway user owns the directory
+## Storage Paths
 
-### Debug Mode
-Enable debug logging:
+Configured under `:cert_store` in `config/config.exs`:
+
+| Key | Default Path |
+|-----|--------------|
+| `certbot_config_dir` | `/app/certbot/config` (persisted in Docker `certs` volume) |
+| `certbot_work_dir` | `/app/certbot/work` |
+| `certbot_logs_dir` | `/app/certbot/logs` |
+| `acme_webroot` | `/app/certbot/webroot` |
+| `cloudflare_credentials` | `/app/certbot/dns_providers/cloudflare.ini` |
+| `dev_cert_dir` | `priv/certs` (fallback self-signed `cert.pem` / `key.pem` in dev/test) |
+
+## Cluster Mode (Primary vs Secondary)
+
+In a cluster, **only the primary node** runs certbot. This prevents multiple nodes from fighting over ACME challenges or burning Let's Encrypt rate limits.
+
+- **Primary** (`Role.primary?() == true`): issues and renews all HTTP-01 and DNS-01 certs, then pushes them to connected peers via `CertificateManager` over encrypted Erlang RPC. Also syncs all existing certs automatically when a peer connects.
+- **Secondary** (`IS_PRIMARY=false`): skips `CertRenewal`, receives cert files from the primary into its local certbot config dir, and reloads `CertStore`.
+
+## Verification & Troubleshooting
+
+Check the cert served for a domain:
 ```bash
-export EXGATEWAY_LOG_LEVEL="debug"
-MIX_ENV=prod mix phx.server
+openssl s_client -connect api.example.com:443 -servername api.example.com </dev/null 2>/dev/null | openssl x509 -noout -dates -subject
 ```
 
-## 🔄 Manual Certificate Management
-
-### Force Certificate Renewal
+Trigger a manual renewal check from a running release/IEx shell:
 ```elixir
-# In IEx console
-SiteEncrypt.force_renew(ElixirGateway.SiteEncrypt)
+ElixirGateway.Cluster.Jobs.CertRenewal.run()
 ```
 
-### Check Certificate Expiry
-```bash
-# Check certificate expiry date
-openssl x509 -in /etc/elixir_gateway/certs/cert.pem -noout -dates
-```
-
-## 🌐 Multiple Domain Support
-
-### Wildcard Certificates
-For subdomains of the same domain:
-```bash
-export LETSENCRYPT_DOMAINS="*.yourdomain.com,yourdomain.com"
-```
-
-### Different Root Domains
-For completely different domains:
-```bash
-export LETSENCRYPT_DOMAINS="api.company1.com,service.company2.com,admin.company3.com"
-```
-
-## 📈 Production Deployment
-
-### Systemd Service
-```ini
-# /etc/systemd/system/elixir_gateway.service
-[Unit]
-Description=Elixir-Gateway API Gateway
-After=network.target
-
-[Service]
-Type=exec
-User=elixir_gateway
-Group=elixir_gateway
-Environment=LETSENCRYPT_DOMAINS=api.yourdomain.com,service1.yourdomain.com
-Environment=LETSENCRYPT_EMAIL=admin@yourdomain.com
-ExecStart=/opt/elixir_gateway/bin/elixir_gateway start
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### Docker Deployment
-```dockerfile
-# Dockerfile additions for Let's Encrypt
-RUN mkdir -p /etc/elixir_gateway/certs
-VOLUME ["/etc/elixir_gateway/certs"]
-
-ENV LETSENCRYPT_DOMAINS=""
-ENV LETSENCRYPT_EMAIL=""
-
-EXPOSE 80 443
-```
-
-## ✅ Verification
-
-Test your SSL setup:
-```bash
-# Test HTTPS connectivity
-curl -I https://api.yourdomain.com
-
-# Check SSL certificate
-openssl s_client -connect api.yourdomain.com:443 -servername api.yourdomain.com
-
-# Verify certificate chain
-curl -I https://api.yourdomain.com --verbose
-```
-
-The gateway will automatically handle SSL certificates for all your domains! 🎉
+Common issues:
+- **`LETSENCRYPT_EMAIL env var is required for certbot`**: Set `LETSENCRYPT_EMAIL` in `.env`.
+- **HTTP-01 challenge fails**: Check that `http://<domain>/.well-known/acme-challenge/test` reaches the gateway on port 80 and that DNS points to this server.
+- **DNS-01 challenge fails**: Check `dns_providers/cloudflare.ini` permissions and make sure the token has `Zone / DNS / Edit` for that zone.
+- **Browser shows self-signed cert**: `CertStore` fell back to `priv/certs/{cert,key}.pem` because no matching cert was found in `/app/certbot/config/live/`. Check gateway logs for `CertbotRunner` errors.
