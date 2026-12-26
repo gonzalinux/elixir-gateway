@@ -68,7 +68,17 @@ Routes handled before the gateway pipeline:
 - `/health`, `/health/ready`, `/health/live` — health probes
 - `/metrics` — Prometheus metrics (protected by `METRICS_AUTH_TOKEN` or private-IP check)
 - `/admin/cluster` — cluster status UI and manual failover (same auth as `/metrics`)
-- `/dev/dashboard` — Phoenix LiveDashboard (dev only)
+
+## Performance
+
+Benchmarked with `k6` against a static JSON backend, with the proxy container capped at **2 CPUs and 3GB RAM**, running the full pipeline (domain routing, 20-pattern bot blocker, dual per-user + per-IP rate limiting, PromEx metrics, and `error` log level):
+
+| Load (15s) | Throughput | Failed | Median / p99 / Max | Memory |
+|---|---|---|---|---|
+| 500 VUs | ~10,200–11,100 req/s | 0% | 45–47ms / 110–122ms / 136ms | ~450 MiB |
+| 3,000 VUs | ~10,000–11,000 req/s | 0% | 89–95ms / 172–188ms / 214ms | ~350 MiB |
+
+For comparison, `nginx` under the same 2-CPU cap and equivalent rules hits ~40,000–55,000 req/s on ~17 MiB RAM, with higher max latency spikes under 3,000 VUs (~6s max vs ~214ms on BEAM). If you only need raw single-box throughput, use nginx; if you want ~10k req/s with predictable tail latency plus built-in Certbot SSL, DDNS failover, and clustering in one Elixir app, this holds up well even on modest hardware.
 
 ## Documentation
 

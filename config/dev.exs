@@ -43,9 +43,6 @@ config :elixirgateway, :bot_blocker,
   block_duration_seconds: 3600,
   max_404s_before_block: 10
 
-# Enable dev routes for dashboard and mailbox
-config :elixirgateway, dev_routes: true
-
 # Do not include metadata nor timestamps in development logs
 config :logger, :console, format: "[$level] $message\n"
 

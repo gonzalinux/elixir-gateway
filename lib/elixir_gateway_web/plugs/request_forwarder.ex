@@ -303,25 +303,8 @@ defmodule ElixirGatewayWeb.Plugs.RequestForwarder do
   defp encode_target(<<>>, acc), do: IO.iodata_to_binary(acc)
 
   defp prepare_headers(conn) do
-    # Filter out hop-by-hop headers and connection-specific headers
-    excluded_headers =
-      MapSet.new([
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "host"
-      ])
-
-    filtered =
-      conn.req_headers
-      |> Enum.reject(fn {name, _value} ->
-        MapSet.member?(excluded_headers, String.downcase(name))
-      end)
+    # Plug/Bandit already lowercases request header names
+    filtered = Enum.reject(conn.req_headers, fn {name, _value} -> excluded_req_header?(name) end)
 
     original_host = conn.assigns[:original_host] || conn.host
     headers = [{"host", original_host} | filtered]
@@ -332,20 +315,28 @@ defmodule ElixirGatewayWeb.Plugs.RequestForwarder do
     end
   end
 
-  defp put_response_headers(conn, headers) do
-    # Filter response headers
-    excluded_headers =
-      MapSet.new([
-        "connection",
-        "keep-alive",
-        "transfer-encoding"
-      ])
+  defp excluded_req_header?(name)
+       when name in [
+              "connection",
+              "keep-alive",
+              "proxy-authenticate",
+              "proxy-authorization",
+              "te",
+              "trailer",
+              "transfer-encoding",
+              "upgrade",
+              "host"
+            ],
+       do: true
 
+  defp excluded_req_header?(_), do: false
+
+  defp put_response_headers(conn, headers) do
     Enum.reduce(headers, conn, fn {name, value}, acc_conn ->
       downcased = String.downcase(name)
 
       cond do
-        MapSet.member?(excluded_headers, downcased) ->
+        excluded_resp_header?(downcased) ->
           acc_conn
 
         downcased == "set-cookie" ->
@@ -356,6 +347,11 @@ defmodule ElixirGatewayWeb.Plugs.RequestForwarder do
       end
     end)
   end
+
+  defp excluded_resp_header?(name) when name in ["connection", "keep-alive", "transfer-encoding"],
+    do: true
+
+  defp excluded_resp_header?(_), do: false
 
   defp request_body(conn) do
     case read_body_chunk(conn) do

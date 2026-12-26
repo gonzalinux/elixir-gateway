@@ -10,7 +10,11 @@ import Config
 # Can be overridden with HTTP_PORT and HTTPS_PORT environment variables
 if http_port = System.get_env("HTTP_PORT") do
   config :elixirgateway, ElixirGatewayWeb.Endpoint,
-    http: [ip: {0, 0, 0, 0}, port: String.to_integer(http_port)]
+    http: [
+      ip: {0, 0, 0, 0},
+      port: String.to_integer(http_port),
+      thousand_island_options: [transport_options: [backlog: 4096]]
+    ]
 end
 
 if https_port = System.get_env("HTTPS_PORT") do
@@ -22,6 +26,17 @@ if https_port = System.get_env("HTTPS_PORT") do
   config :elixirgateway, ElixirGatewayWeb.Endpoint,
     https: Keyword.put(existing_https, :port, String.to_integer(https_port))
 end
+
+# Shard Finch's connection pool across schedulers to avoid a single NimblePool bottleneck
+config :elixirgateway, :finch,
+  name: ElixirGateway.Finch,
+  pools: %{
+    :default => [
+      size: 25,
+      count: max(System.schedulers_online(), 2),
+      conn_max_idle_time: 30_000
+    ]
+  }
 
 # Metrics authentication token (all environments)
 # If set, metrics endpoint will require Bearer token authentication

@@ -46,17 +46,6 @@ defmodule ElixirGatewayWeb.Router do
     post("/cluster/failover", AdminController, :trigger_failover)
   end
 
-  # Enable LiveDashboard in development (must come before catch-all)
-  if Application.compile_env(:elixirgateway, :dev_routes) do
-    import Phoenix.LiveDashboard.Router
-
-    scope "/dev" do
-      pipe_through([:fetch_session, :protect_from_forgery])
-
-      live_dashboard("/dashboard", metrics: ElixirGatewayWeb.Telemetry)
-    end
-  end
-
   # Gateway routes - catch all remaining requests
   scope "/", ElixirGatewayWeb do
     pipe_through(:gateway)

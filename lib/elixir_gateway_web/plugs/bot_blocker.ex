@@ -20,26 +20,26 @@ defmodule ElixirGatewayWeb.Plugs.BotBlocker do
   require Logger
 
   @suspicious_patterns [
-    ~r/\.php$/i,
-    ~r/\.asp$/i,
-    ~r/\.aspx$/i,
-    ~r/\.env$/i,
-    ~r/\.git/i,
-    ~r/wp-admin/i,
-    ~r/wp-content/i,
-    ~r/wp-includes/i,
-    ~r/wp-config/i,
-    ~r/phpmyadmin/i,
-    ~r/adminer/i,
-    ~r/sqlmanager/i,
-    ~r/db\.php/i,
-    ~r/database/i,
-    ~r/mysql/i,
-    ~r/config\.php/i,
-    ~r/shell/i,
-    ~r/eval-stdin\.php/i,
-    ~r/backdoor/i,
-    ~r/webshell/i
+    ~S"\.php$",
+    ~S"\.asp$",
+    ~S"\.aspx$",
+    ~S"\.env$",
+    ~S"\.git",
+    "wp-admin",
+    "wp-content",
+    "wp-includes",
+    "wp-config",
+    "phpmyadmin",
+    "adminer",
+    "sqlmanager",
+    ~S"db\.php",
+    "database",
+    "mysql",
+    ~S"config\.php",
+    "shell",
+    ~S"eval-stdin\.php",
+    "backdoor",
+    "webshell"
   ]
 
   @table_name :bot_blocker_ips
@@ -74,9 +74,19 @@ defmodule ElixirGatewayWeb.Plugs.BotBlocker do
   end
 
   defp is_suspicious_path?(path) do
-    Enum.any?(@suspicious_patterns, fn pattern ->
-      String.match?(path, pattern)
-    end)
+    String.match?(path, suspicious_regex())
+  end
+
+  defp suspicious_regex do
+    case :persistent_term.get({__MODULE__, :suspicious_regex}, nil) do
+      nil ->
+        regex = Regex.compile!(Enum.join(@suspicious_patterns, "|"), "i")
+        :persistent_term.put({__MODULE__, :suspicious_regex}, regex)
+        regex
+
+      regex ->
+        regex
+    end
   end
 
   defp is_blocked?(ip) do

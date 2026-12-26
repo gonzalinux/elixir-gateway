@@ -177,7 +177,6 @@ export MIN_REQ_THRESHOLD=20
 - **`/metrics`** endpoint for Prometheus scraping
   - Token authentication (if `METRICS_AUTH_TOKEN` env var is set)
   - IP-based authentication (fallback, allows private networks only)
-- **`/dev/dashboard`** Phoenix LiveDashboard (dev only)
 - **Structured JSON logging** via `ElixirGateway.JsonLogHandler` for Grafana Alloy ingestion
   - Runs as a second OTP logger handler — stdout console format is unchanged
   - Each line is a JSON object: `timestamp`, `level`, `message`, `node`, `metadata`

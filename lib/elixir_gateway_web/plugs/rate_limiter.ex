@@ -6,13 +6,7 @@ defmodule ElixirGatewayWeb.Plugs.RateLimiter do
   import Plug.Conn
   require Logger
 
-  def init(opts) do
-    rate_limit_config = Application.get_env(:elixirgateway, :gateway)[:rate_limit] || []
-    user_requests_per_minute = Keyword.get(rate_limit_config, :user_requests_per_minute, 100)
-    ip_requests_per_minute = Keyword.get(rate_limit_config, :ip_requests_per_minute, 500)
-
-    [rate_limit_config: {user_requests_per_minute, ip_requests_per_minute}] ++ opts
-  end
+  def init(opts), do: opts
 
   def call(conn, opts) do
     if bypass?(conn) do
@@ -36,7 +30,14 @@ defmodule ElixirGatewayWeb.Plugs.RateLimiter do
 
   defp do_call(conn, opts) do
     {user_requests_per_minute, ip_requests_per_minute} =
-      Keyword.get(opts, :rate_limit_config, {100, 500})
+      Keyword.get_lazy(opts, :rate_limit_config, fn ->
+        rate_limit_config = Application.get_env(:elixirgateway, :gateway)[:rate_limit] || []
+
+        {
+          Keyword.get(rate_limit_config, :user_requests_per_minute, 100),
+          Keyword.get(rate_limit_config, :ip_requests_per_minute, 500)
+        }
+      end)
 
     conn = fetch_cookies(conn)
     ip_address = get_ip_address(conn)
