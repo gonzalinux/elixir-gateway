@@ -2,6 +2,8 @@ defmodule ElixirGatewayWeb.Router do
   use ElixirGatewayWeb, :router
 
   pipeline :gateway do
+    # Plugs below read cookies, including on rate-limit bypass requests
+    plug(:fetch_cookies)
     plug(ElixirGatewayWeb.Plugs.BotBlocker)
     plug(ElixirGatewayWeb.Plugs.RateLimiter)
     plug(ElixirGatewayWeb.Plugs.WebSocketUpgradePlug)
