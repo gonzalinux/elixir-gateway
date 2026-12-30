@@ -18,7 +18,9 @@ defmodule ElixirGatewayWeb.Plugs.HttpsRedirectPlug do
     end
   end
 
-  defp https?(conn) do
+  @doc "Whether the client is on HTTPS, directly or through a proxy in front of the gateway."
+  @spec https?(Plug.Conn.t()) :: boolean()
+  def https?(conn) do
     conn.scheme == :https or
       get_req_header(conn, "x-forwarded-proto") == ["https"]
   end

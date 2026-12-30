@@ -55,6 +55,9 @@ Internet → Bot Blocker → Rate Limiter → WebSocket Upgrade Check → Domain
   - Never retries a failed request (not even GETs, which may have side effects): the client decides whether to resend
   - Percent-encodes bytes Mint rejects in the path and query (raw UTF-8 like `?tag=energético`, spaces), keeping existing `%XX` escapes so nothing is double-encoded
 - **`WebSocketUpgradePlug`** - Detects and handles WebSocket upgrade requests
+- **`SecurityHeadersPlug`** - Adds `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and HSTS when the backend didn't set them
+  - Runs first in the gateway pipeline (via `register_before_send`), so gateway-generated responses get them too
+  - HSTS only on HTTPS responses of `force_https` services; max-age from `HSTS_MAX_AGE` (default 86400)
 - **`MetricsAuthPlug`** - Protects `/metrics` endpoint with authentication
 
 #### WebSocket Proxying

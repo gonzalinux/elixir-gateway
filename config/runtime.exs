@@ -77,6 +77,11 @@ if System.get_env("BOT_BLOCKER_ENABLED") do
     max_404s_before_block: 10
 end
 
+# Strict-Transport-Security max-age in seconds (all environments)
+if hsts_max_age = System.get_env("HSTS_MAX_AGE") do
+  config :elixirgateway, :security_headers, hsts_max_age: String.to_integer(hsts_max_age)
+end
+
 # JSON structured logging for Grafana Alloy ingestion
 # Set JSON_LOG_PATH to a path in the shared Docker volume to enable
 if path = System.get_env("JSON_LOG_PATH") do

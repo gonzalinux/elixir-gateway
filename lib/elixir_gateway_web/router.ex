@@ -2,6 +2,8 @@ defmodule ElixirGatewayWeb.Router do
   use ElixirGatewayWeb, :router
 
   pipeline :gateway do
+    # First, so its headers also reach responses halted by the plugs below
+    plug(ElixirGatewayWeb.Plugs.SecurityHeadersPlug)
     # Plugs below read cookies, including on rate-limit bypass requests
     plug(:fetch_cookies)
     plug(ElixirGatewayWeb.Plugs.BotBlocker)

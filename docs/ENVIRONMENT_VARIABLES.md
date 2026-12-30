@@ -32,6 +32,7 @@ SSL domains (both HTTP-01 and DNS-01 wildcards) are configured per service in `g
 | `RATE_LIMIT_BYPASS_TOKEN` | Unset | No | If set, requests with header `x-ratelimit-bypass-token: <value>` skip rate limiting (for load testing; usage is logged). Leave unset in prod unless load testing. |
 | `BOT_BLOCKER_ENABLED` | `true` | No | Set to `false` to disable automatic blocking of exploit/scanner paths. |
 | `BOT_BLOCK_DURATION` | `3600` | No | Seconds to block offending IPs with HTTP `403`. |
+| `HSTS_MAX_AGE` | `86400` | No | `Strict-Transport-Security` max-age in seconds, sent on HTTPS responses of `force_https` services. `0` tells browsers to forget the host. |
 | `METRICS_AUTH_TOKEN` | Unset | No | Protects `/metrics` and `/admin/cluster` with `Authorization: Bearer <token>`. When unset, only private network IPs are allowed. |
 
 ## Logging (Grafana Alloy / VictoriaLogs)
